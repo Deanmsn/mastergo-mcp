@@ -5,6 +5,9 @@
  * 不依赖官方 MCP 网关（/mcp/*，需付费席位）。浏览器登录态（Cookie）即可访问。
  */
 
+import fs from "node:fs";
+import os from "node:os";
+import path from "node:path";
 import axios, { AxiosError } from "axios";
 import type { Config } from "./config.js";
 
@@ -179,17 +182,99 @@ export class MasterGoClient {
 
   // ---- 网页 API ----
 
-  /** 文件元信息：GET /api/v1/documents/{fileId}?pageName=file */
-  getFileMeta(fileId: string): Promise<any> {
-    return withCache(`meta:${fileId}`, () =>
-      this.request({ method: "GET", path: `/api/v1/documents/${fileId}`, params: { pageName: "file" } })
-    );
-  }
-
-  // 全量 /data 二进制的专用缓存（可能数十 MB，只缓存少量条目避免内存膨胀）
+  // 全量 /data 二进制的内存 LRU 缓存 + 可选跨进程磁盘缓存（按 fileKey + updateAt 自动失效）
   private fullDataCache = new Map<string, { buf: Buffer; expiresAt: number }>();
   private static readonly FULL_DATA_MAX = 2;
   private static readonly FULL_DATA_TTL_MS = 5 * 60 * 1000;
+  private static readonly DISK_CACHE_MAX_BYTES = 400 * 1024 * 1024;
+  private fileVersionMap = new Map<string, string>();
+
+  private getDiskCacheDir(): string | null {
+    if (process.env.MG_DISK_CACHE === "0") return null;
+    return process.env.MG_CACHE_DIR || path.join(os.tmpdir(), "mastergo-mcp-cache");
+  }
+
+  private diskCacheFile(fileKey: string, version: string): string | null {
+    const dir = this.getDiskCacheDir();
+    if (!dir) return null;
+    const safeKey = fileKey.replace(/[^A-Za-z0-9_-]/g, "_");
+    const safeVer = version.replace(/[^A-Za-z0-9_-]/g, "_").slice(0, 48);
+    return path.join(dir, `${safeKey}__${safeVer}.bin`);
+  }
+
+  private readDiskCache(fileKey: string): Buffer | null {
+    const ver = this.fileVersionMap.get(fileKey);
+    if (!ver) return null;
+    const fp = this.diskCacheFile(fileKey, ver);
+    if (!fp) return null;
+    try {
+      if (!fs.existsSync(fp)) return null;
+      const buf = fs.readFileSync(fp);
+      if (buf.length < 512) return null;
+      // 刷新 mtime 供 LRU 淘汰判断
+      const now = new Date();
+      try { fs.utimesSync(fp, now, now); } catch { /* ignore */ }
+      return buf;
+    } catch {
+      return null;
+    }
+  }
+
+  private writeDiskCache(fileKey: string, buf: Buffer): void {
+    const ver = this.fileVersionMap.get(fileKey);
+    if (!ver || buf.length < 512) return;
+    const dir = this.getDiskCacheDir();
+    const fp = this.diskCacheFile(fileKey, ver);
+    if (!dir || !fp) return;
+    try {
+      fs.mkdirSync(dir, { recursive: true });
+      // 清理同 fileKey 的旧版本快照
+      const safeKeyPrefix = `${fileKey.replace(/[^A-Za-z0-9_-]/g, "_")}__`;
+      for (const name of fs.readdirSync(dir)) {
+        if (name.startsWith(safeKeyPrefix) && path.join(dir, name) !== fp) {
+          try { fs.unlinkSync(path.join(dir, name)); } catch { /* ignore */ }
+        }
+      }
+      // 原子落盘（临时文件 + rename，避免并发读取半截文件）
+      const tmp = `${fp}.${process.pid}.${Date.now()}.tmp`;
+      fs.writeFileSync(tmp, buf);
+      fs.renameSync(tmp, fp);
+
+      // 总容量超限时按 mtime 从旧到新 LRU 淘汰
+      const entries = fs.readdirSync(dir)
+        .filter((n) => n.endsWith(".bin"))
+        .map((n) => {
+          const full = path.join(dir, n);
+          const st = fs.statSync(full);
+          return { full, size: st.size, mtime: st.mtimeMs };
+        })
+        .sort((a, b) => a.mtime - b.mtime);
+      let total = entries.reduce((s, e) => s + e.size, 0);
+      for (const e of entries) {
+        if (total <= MasterGoClient.DISK_CACHE_MAX_BYTES) break;
+        if (e.full === fp) continue;
+        try {
+          fs.unlinkSync(e.full);
+          total -= e.size;
+        } catch { /* ignore */ }
+      }
+    } catch {
+      // 磁盘缓存属加速层，写入失败不影响主流程
+    }
+  }
+
+  /** 文件元信息：GET /api/v1/documents/{fileId}?pageName=file（同时记录 fileKey -> updateAt 供磁盘缓存版本校验） */
+  async getFileMeta(fileId: string): Promise<any> {
+    const res = await withCache(`meta:${fileId}`, () =>
+      this.request<any>({ method: "GET", path: `/api/v1/documents/${fileId}`, params: { pageName: "file" } })
+    );
+    const fk = res?.data?.fileKey;
+    const upd = res?.data?.updateAt ?? res?.data?.batchVersion;
+    if (typeof fk === "string" && fk && upd !== undefined && upd !== null) {
+      this.fileVersionMap.set(fk, String(upd));
+    }
+    return res;
+  }
 
   /**
    * 拉取 /data/{fileKey} 私有二进制字节。默认全量下载；传 maxBytes 时尝试用 Range 只取前段。
@@ -207,6 +292,20 @@ export class MasterGoClient {
     const cacheKey = `full:${fileKey}`;
     const hit = this.fullDataCache.get(cacheKey);
     if (hit && hit.expiresAt > Date.now()) return hit.buf;
+
+    // 跨进程磁盘缓存命中（按 fileKey + updateAt 版本绑定，文件编辑后自动失效）
+    const diskBuf = this.readDiskCache(fileKey);
+    if (diskBuf) {
+      if (this.fullDataCache.size >= MasterGoClient.FULL_DATA_MAX) {
+        const oldest = this.fullDataCache.keys().next().value;
+        if (oldest !== undefined) this.fullDataCache.delete(oldest);
+      }
+      this.fullDataCache.set(cacheKey, {
+        buf: diskBuf,
+        expiresAt: Date.now() + MasterGoClient.FULL_DATA_TTL_MS,
+      });
+      return diskBuf;
+    }
 
     const headers: Record<string, string> = { ...this.headers() };
     if (maxBytes) headers["Range"] = `bytes=0-${maxBytes - 1}`;
@@ -236,6 +335,7 @@ export class MasterGoClient {
         buf,
         expiresAt: Date.now() + MasterGoClient.FULL_DATA_TTL_MS,
       });
+      this.writeDiskCache(fileKey, buf);
     }
     return buf;
   }
@@ -380,6 +480,47 @@ export class MasterGoClient {
     const { listLocalComponents } = await import("./node-tree.js");
     const buf = await this.fetchData(fileKey);
     return listLocalComponents(buf, fileId);
+  }
+
+  /**
+   * 从 MasterGo 图片资源 CDN（`https://image-resource.mastergo.com/...`）下载图片到本地路径。
+   * 仅允许 `image-resource.mastergo.com` 域名，防止任意 URL SSRF。
+   */
+  async downloadImageAsset(
+    imageRefOrUrl: string,
+    savePath: string
+  ): Promise<{ url: string; savePath: string; bytes: number; contentType: string }> {
+    const trimmed = imageRefOrUrl.trim();
+    let url: string;
+    if (/^https?:\/\//i.test(trimmed)) {
+      const u = new URL(trimmed);
+      if (u.hostname !== "image-resource.mastergo.com") {
+        throw new MasterGoError(`仅允许下载 image-resource.mastergo.com 域名下的设计稿图片资源：${u.hostname}`);
+      }
+      url = u.toString();
+    } else {
+      const clean = trimmed.replace(/^\/+/, "");
+      if (!/^[A-Za-z0-9/._-]+$/.test(clean) || clean.includes("..")) {
+        throw new MasterGoError(`非法 imageRef 路径：${imageRefOrUrl}`);
+      }
+      url = `https://image-resource.mastergo.com/${clean}`;
+    }
+
+    try {
+      const res = await this.client.get(url, { responseType: "arraybuffer" });
+      const buf = Buffer.from(res.data as ArrayBuffer);
+      const absPath = path.resolve(savePath);
+      fs.mkdirSync(path.dirname(absPath), { recursive: true });
+      fs.writeFileSync(absPath, buf);
+      return {
+        url,
+        savePath: absPath,
+        bytes: buf.length,
+        contentType: String(res.headers["content-type"] || "application/octet-stream"),
+      };
+    } catch (err) {
+      throw toMasterGoError(err);
+    }
   }
 
   // ---- /mcp/* 网关接口已完全移除（不依赖官方 MCP，走纯网页 API 自研） ----

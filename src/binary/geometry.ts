@@ -270,9 +270,15 @@ export function parseTextNode(
 
   let q = idx + 2;
   let alignHorizontal: "LEFT" | "CENTER" | "RIGHT" = "LEFT";
+  let alignVertical: "TOP" | "CENTER" | "BOTTOM" = "TOP";
   if (q + 1 < end && buf[q] === 0x01) {
     if (buf[q + 1] === 0x01) alignHorizontal = "RIGHT";
     else if (buf[q + 1] === 0x02) alignHorizontal = "CENTER";
+    q += 2;
+  }
+  if (q + 1 < end && buf[q] === 0x02) {
+    if (buf[q + 1] === 0x01) alignVertical = "CENTER";
+    else if (buf[q + 1] === 0x02) alignVertical = "BOTTOM";
     q += 2;
   }
 
@@ -361,6 +367,7 @@ export function parseTextNode(
       fontSize: st?.fontSize ?? null,
       lineHeight: st?.lineHeight ?? null,
       letterSpacing: st?.letterSpacing ?? null,
+      ...(st?.decoration ? { decoration: st.decoration } : {}),
     };
   });
 
@@ -405,17 +412,104 @@ export function parseTextNode(
   const out: NodeText = {
     characters: fullText,
     alignHorizontal,
+    ...(alignVertical !== "TOP" ? { alignVertical } : {}),
     fontFamily: primary.fontFamily,
     fontPostScriptName: primary.fontPostScriptName,
     fontSize: primary.fontSize,
     lineHeight: primary.lineHeight,
     letterSpacing: primary.letterSpacing,
+    ...(primary.decoration ? { decoration: primary.decoration } : {}),
   };
   if (finalRuns.length > 1 && (uniqueStyleIds.size > 1 || hasMultiColors)) {
     out.runs = finalRuns;
   }
   return out;
 }
+
+/**
+ * 解析记录尾部的四边独立描边宽度：`2c 00 2d <top> <right> <bottom> <left>`（每边 `00` 或 4B 紧凑浮点）。
+ * 仅当存在非零边且四边不全等时返回 `[t, r, b, l]`，否则返回 null（四边等宽沿用 strokeWeight）。
+ */
+export function parseIndividualStrokeWeights(
+  buf: Buffer,
+  geomPos: number,
+  end: number,
+): [number, number, number, number] | null {
+  // 2d 出现在节点记录末尾（通常位于末尾 48 字节内），反向搜索效率高且避免撞到前面的 JSON/浮点
+  const start = Math.max(geomPos, end - 96);
+  for (let i = end - 6; i >= start; i--) {
+    if (buf[i] !== 0x2d) continue;
+    // 要求前导为 `2c 00` 或 `27 00` / `00`（现代记录均为 `2c 00 2d`，legacy 为 `27 00 2d` 或 `1d 01 2d`）
+    const prevOk =
+      (i >= 2 && buf[i - 2] === 0x2c && buf[i - 1] === 0x00) ||
+      (i >= 2 && buf[i - 2] === 0x27 && buf[i - 1] === 0x00) ||
+      (i >= 2 && buf[i - 2] === 0x1d && buf[i - 1] === 0x01);
+    if (!prevOk) continue;
+
+    let q = i + 1;
+    const ws: number[] = [];
+    let ok = true;
+    for (let k = 0; k < 4; k++) {
+      if (q >= end) { ok = false; break; }
+      if (buf[q] === 0x00) {
+        ws.push(0);
+        q += 1;
+      } else if (q + 4 <= end && plausibleTag(buf[q])) {
+        const v = decFloat(buf, q);
+        if (!Number.isFinite(v) || v < 0 || v > 500) { ok = false; break; }
+        ws.push(v);
+        q += 4;
+      } else {
+        ok = false;
+        break;
+      }
+    }
+    if (!ok) continue;
+    // 紧随其后应为 `2e` 或 `00` 记录尾
+    if (q < end && buf[q] !== 0x2e && buf[q] !== 0x00) continue;
+    const anyPos = ws.some((v) => v > 0);
+    const allEq = ws.every((v) => Math.abs(v - ws[0]) < 1e-4);
+    if (anyPos && !allEq) {
+      return [ws[0], ws[1], ws[2], ws[3]];
+    }
+    return null;
+  }
+  return null;
+}
+
+/**
+ * 解析容器的 clipsContent（overflow: hidden）：
+ *   - legacy FRAME：`1c 07 09` / `1c 07 0a` → true，`1c 07 03` → false（yogurt 63/63 实测 100%）；
+ *   - modern FRAME/COMPONENT/COMPONENT_SET：`1c 07 01 01 ... 05 <0|1> 06 <0|1>` 中 `06 01` → true、`06 00` → false（antd5 FRAME 33/33 实测 100%）。
+ */
+export function parseClipsContent(
+  buf: Buffer,
+  geomPos: number,
+  end: number,
+  type: string | null,
+): boolean | undefined {
+  if (type !== "FRAME" && type !== "COMPONENT" && type !== "COMPONENT_SET") return undefined;
+  const stop1c = Math.min(end, geomPos + 384);
+  let b1 = -1;
+  for (let i = geomPos; i + 3 < stop1c; i++) {
+    if (buf[i] === 0x1c && buf[i + 1] === 0x07) { b1 = i; break; }
+  }
+  if (b1 < 0) return undefined;
+  const c = buf[b1 + 2];
+  if (c === 0x09 || c === 0x0a) return true;
+  if (c === 0x03) return false;
+  if (c === 0x01 && buf[b1 + 3] === 0x01) {
+    const stop = Math.min(end, b1 + 56);
+    for (let q = b1 + 4; q + 3 < stop; q++) {
+      if (buf[q] === 0x05 && buf[q + 1] <= 1 && buf[q + 2] === 0x06 && buf[q + 3] <= 1) {
+        return buf[q + 3] === 1;
+      }
+    }
+  }
+  return undefined;
+}
+
+const IMAGE_CDN_BASE = "https://image-resource.mastergo.com/";
 
 /**
  * 解析节点几何/布局属性。
@@ -613,12 +707,20 @@ export function parseNodeGeometry(
         kind: entry ? entry.kind : "UNKNOWN",
         color: entry ? entry.color : null,
       };
-      if (entry?.imageRef) paint.imageRef = entry.imageRef;
+      if (entry?.imageRef) {
+        paint.imageRef = entry.imageRef;
+        paint.imageUrl = `${IMAGE_CDN_BASE}${entry.imageRef}`;
+      }
+      if (entry?.scaleMode) paint.scaleMode = entry.scaleMode;
       if (entry?.isVisible === false) paint.isVisible = false;
       target.push(paint);
     }
   }
 
   g.autoLayout = parseAutoLayout(buf, geomPos, end);
+  const sws = parseIndividualStrokeWeights(buf, geomPos, end);
+  if (sws) g.strokeWeights = sws;
+  const clips = parseClipsContent(buf, geomPos, end, type);
+  if (clips !== undefined) g.clipsContent = clips;
   return g;
 }

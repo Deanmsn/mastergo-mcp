@@ -2,12 +2,14 @@
  * MCP 工具实现（基于 MasterGo **网页接口**自研，不依赖官方 MCP 网关 /mcp/*）。
  *
  * 认证：浏览器 Cookie（MG_COOKIE）即可；无需付费席位 / 个人访问令牌。
- * 当前已实现（12 个）：
- *   - get_file_meta：文件元信息（/api/v1/documents/{id}）
+ * 当前已实现（14 个）：
+ *   - get_file_meta：文件元信息（/api/v1/documents/{id}，含 cover 封面路径）
  *   - list_pages：页面列表（解析 /data/{fileKey} 私有二进制索引）
+ *   - list_frames：轻量画板目录（仅返回页面顶层画板/容器的 id/name/w/h/x/y，极省 Token）
  *   - get_file_nodes：全量节点索引（页面 + 全部名节点的 id/名称，可搜索过滤）
- *   - get_page_tree：节点树（父子层级 + 类型 + 几何/布局属性 + 颜色/描边/阴影/文本）
- *   - inspect_frame：高精度、低 Token 单个画板/组件 CSS 嵌套树（前端还原首选）
+ *   - get_page_tree：节点树（父子层级 + 类型 + 几何/布局/单边描边/裁剪/颜色/阴影模糊/文本）
+ *   - inspect_frame：高精度、超低 Token 单个画板/组件 CSS 嵌套树（默认紧凑 JSON / 可选 DSL，前端还原首选）
+ *   - download_image：将设计稿中的 IMAGE 资源（imageRef / imageUrl / cover）直接下载到本地目录
  *   - list_styles：文件内颜色样式（PAINT）
  *   - list_text_styles：文件内文字样式（TEXT）
  *   - list_effect_styles：文件内效果样式（EFFECT，阴影/模糊）
@@ -70,7 +72,7 @@ function computeGradientAngleDeg(handles: Array<{ x: number; y: number }> | unde
   return roundNum(deg);
 }
 
-function inferFontWeight(fontName: string | null | undefined): number | undefined {
+export function inferFontWeight(fontName: string | null | undefined): number | undefined {
   if (!fontName) return undefined;
   const s = fontName.toLowerCase();
   if (/black|heavy|超黑/.test(s)) return 900;
@@ -119,7 +121,9 @@ function formatPaintsCompact(paints: any[]): unknown[] {
         out.push(gradOut);
       }
     } else if (p.kind === "IMAGE") {
-      out.push(p.imageRef ? `image(${p.imageRef})` : `image(${p.refId})`);
+      const target = p.imageUrl || (p.imageRef ? `https://image-resource.mastergo.com/${p.imageRef}` : p.refId);
+      const fit = p.scaleMode === "FILL" ? "cover" : p.scaleMode === "FIT" ? "contain" : p.scaleMode === "TILE" ? "repeat" : "";
+      out.push(fit ? `image(${target}, ${fit})` : `image(${target})`);
     }
   }
   return out;
@@ -238,6 +242,7 @@ function formatNodeCompact(
   if (g.cornerRadius !== null && g.cornerRadius !== undefined) {
     item.radius = Array.isArray(g.cornerRadius) ? g.cornerRadius.map(roundNum) : roundNum(g.cornerRadius);
   }
+  if (g.clipsContent === true) item.overflow = "hidden";
 
   const fills = formatPaintsCompact(g.fills);
   if (fills.length > 0) {
@@ -249,13 +254,30 @@ function formatNodeCompact(
   }
 
   const strokes = formatPaintsCompact(g.strokes);
-  if (strokes.length > 0 && g.strokeWeight !== 0) {
-    const sw = roundNum(g.strokeWeight ?? 1);
+  const sws: number[] | null = Array.isArray(g.strokeWeights) && g.strokeWeights.length === 4 ? g.strokeWeights : null;
+  if (strokes.length > 0 && (sws !== null || g.strokeWeight !== 0)) {
     const align = g.strokeAlign ?? "CENTER";
-    if (strokes.length === 1 && typeof strokes[0] === "string") {
-      item.border = align === "CENTER" ? `${sw}px solid ${strokes[0]}` : `${sw}px solid ${strokes[0]} (${align})`;
+    const alignSuffix = align === "CENTER" ? "" : ` (${align})`;
+    if (sws && strokes.length === 1 && typeof strokes[0] === "string") {
+      const [wt, wr, wb, wl] = sws.map(roundNum);
+      const nonZero = [
+        wt > 0 ? ["top", wt] : null,
+        wr > 0 ? ["right", wr] : null,
+        wb > 0 ? ["bottom", wb] : null,
+        wl > 0 ? ["left", wl] : null,
+      ].filter(Boolean) as Array<[string, number]>;
+      if (nonZero.length === 1) {
+        item.border = `${nonZero[0][0]}:${nonZero[0][1]}px solid ${strokes[0]}${alignSuffix}`;
+      } else {
+        item.border = `[${wt},${wr},${wb},${wl}]px solid ${strokes[0]}${alignSuffix}`;
+      }
     } else {
-      item.border = { width: sw, align, color: strokes };
+      const sw = roundNum(g.strokeWeight ?? 1);
+      if (strokes.length === 1 && typeof strokes[0] === "string") {
+        item.border = `${sw}px solid ${strokes[0]}${alignSuffix}`;
+      } else {
+        item.border = { width: sws ? sws.map(roundNum) : sw, align, color: strokes };
+      }
     }
   }
 
@@ -313,6 +335,8 @@ function formatNodeCompact(
       if (fw !== undefined && fw !== 400) textOut.fontWeight = fw;
     }
     if (t.alignHorizontal && t.alignHorizontal !== "LEFT") textOut.align = t.alignHorizontal;
+    if (t.alignVertical && t.alignVertical !== "TOP") textOut.valign = t.alignVertical;
+    if (t.decoration) textOut.decoration = t.decoration;
     if (t.letterSpacing) textOut.letterSpacing = roundNum(t.letterSpacing);
     if (Array.isArray(t.runs) && t.runs.length > 1) {
       textOut.runs = t.runs.map((r: any) => {
@@ -325,6 +349,7 @@ function formatNodeCompact(
           const rfw = inferFontWeight(rf);
           if (rfw !== undefined && rfw !== 400) ro.fontWeight = rfw;
         }
+        if (r.decoration) ro.decoration = r.decoration;
         if (r.letterSpacing) ro.letterSpacing = roundNum(r.letterSpacing);
         if (r.color) {
           const hex = formatCssColor(r.color);
@@ -359,6 +384,7 @@ function renderCompactDsl(node: Record<string, unknown>, indent = 0): string {
   if (node.opacity !== undefined) parts.push(`op:${node.opacity}`);
   if (node.rotation !== undefined) parts.push(`rot:${node.rotation}deg`);
   if (node.radius !== undefined) parts.push(`r:${Array.isArray(node.radius) ? node.radius.join("/") : node.radius}`);
+  if (node.overflow === "hidden") parts.push("clip");
   if (node.bg !== undefined) parts.push(`bg:${typeof node.bg === "string" ? node.bg : JSON.stringify(node.bg)}`);
   if (node.color !== undefined) parts.push(`c:${typeof node.color === "string" ? node.color : JSON.stringify(node.color)}`);
   if (node.border !== undefined) parts.push(`bd:${typeof node.border === "string" ? node.border : JSON.stringify(node.border)}`);
@@ -382,6 +408,8 @@ function renderCompactDsl(node: Record<string, unknown>, indent = 0): string {
     if (t.fontWeight !== undefined) tp.push(`fw:${t.fontWeight}`);
     if (t.font) tp.push(`ff:${t.font}`);
     if (t.align) tp.push(`ta:${t.align}`);
+    if (t.valign) tp.push(`va:${t.valign}`);
+    if (t.decoration) tp.push(`dec:${t.decoration}`);
     if (t.letterSpacing) tp.push(`ls:${t.letterSpacing}`);
     parts.push(tp.join(" "));
     parts.push(`text=${JSON.stringify(t.characters)}`);
@@ -452,6 +480,87 @@ export function buildTools(): ToolDef[] {
         if (!fileKey) throw new MasterGoError("无法获取 fileKey，请检查文件 ID 与访问权限");
         const pages = await client.getFilePageList(fileKey);
         return jsonOut({ source: "web-data-index", fileId, fileKey, totalPages: pages.length, pages });
+      },
+    },
+
+    {
+      name: "list_frames",
+      description:
+        "轻量列出指定页面下的所有顶层画板/容器目录（仅返回 id、name、type、w、h、x、y，极低 Token）。" +
+        "推荐在调用 inspect_frame 前用本工具快速浏览整页画板清单，精准挑出目标 layer_id。" +
+        "参数 file 可传文件 ID 或完整 URL；page 省略时自动采用 URL 的 page_id 或单页文件的唯一页面。",
+      params: {
+        file: z.string().describe("MasterGo 文件 ID 或完整文件 URL（必填）"),
+        page: z.string().optional().describe("目标页面 id（可省略，自动取 URL 的 page_id 或单页文件首页）"),
+        search: z.string().optional().describe("按画板名称子串过滤（可选）"),
+        include_hidden: z.boolean().optional().describe("是否包含隐藏画板，默认 false"),
+      },
+      run: async (client, args) => {
+        const parsed = normalize(String(args.file));
+        const meta = await client.getFileMeta(parsed.fileId);
+        const fileKey: string | undefined = meta.data?.fileKey;
+        if (!fileKey) throw new MasterGoError("无法获取 fileKey，请检查文件 ID 与访问权限");
+
+        let pageId = String(args.page || parsed.pageId || "");
+        if (!pageId) {
+          const pages = await client.getFilePageList(fileKey);
+          if (pages.length === 1) pageId = pages[0].id;
+          else {
+            throw new MasterGoError(
+              `文件包含 ${pages.length} 个页面，请传 page 参数（可选：${pages.slice(0, 5).map((p) => `${p.id}=${p.name}`).join("、")}）`
+            );
+          }
+        }
+
+        const tree = await client.getPageTree(fileKey, pageId);
+        const includeHidden = args.include_hidden === true;
+        const search = args.search ? String(args.search) : undefined;
+        const topNodes = (tree.children[pageId] ?? [])
+          .filter((n: any) => includeHidden || n.isVisible !== false)
+          .filter((n: any) => !search || (n.name || "").includes(search))
+          .map((n: any) => ({
+            id: n.id,
+            name: n.name ?? "",
+            type: n.type ?? null,
+            w: typeof n.geometry?.width === "number" ? roundNum(n.geometry.width) : null,
+            h: typeof n.geometry?.height === "number" ? roundNum(n.geometry.height) : null,
+            x: typeof n.geometry?.x === "number" ? roundNum(n.geometry.x) : 0,
+            y: typeof n.geometry?.y === "number" ? roundNum(n.geometry.y) : 0,
+            ...(n.isVisible === false ? { visible: false } : {}),
+          }));
+
+        return JSON.stringify({
+          source: "web-data-frame-list",
+          fileId: parsed.fileId,
+          fileName: meta.data?.name ?? null,
+          pageId,
+          totalFrames: topNodes.length,
+          frames: topNodes,
+        });
+      },
+    },
+
+    {
+      name: "download_image",
+      description:
+        "下载 MasterGo 设计稿中的图片资产到本地路径（如前端项目 static/ 目录）。" +
+        "支持直接传入 inspect_frame / get_page_tree 返回的 imageRef（如 129045716244180/.../xxx.png）、" +
+        "imageUrl（https://image-resource.mastergo.com/...）或 get_file_meta 返回的 cover 路径。" +
+        "安全限制：仅允许从 image-resource.mastergo.com 下载。",
+      params: {
+        image: z
+          .string()
+          .describe("图片 imageRef 路径或完整 https://image-resource.mastergo.com/... URL（必填）"),
+        save_path: z
+          .string()
+          .describe("保存到的本地文件路径（如 C:/project/static/banner.png，必填，自动创建父目录）"),
+      },
+      run: async (client, args) => {
+        const res = await client.downloadImageAsset(String(args.image), String(args.save_path));
+        return jsonOut({
+          source: "web-image-resource",
+          ...res,
+        });
       },
     },
 

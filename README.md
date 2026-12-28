@@ -9,7 +9,7 @@
 - **单 Cookie 认证**：浏览器 Cookie（`gfsessionid=...`）即可访问文件元信息 / 页面列表 / 全量节点索引，无需个人访问令牌、无需付费席位
 - **单文件产物**：esbuild 打成自包含 `dist/index.cjs`（含 shebang，`bin` 名为 `mastergo-mcp`），运行时无需 node_modules / tsx
 - **私有二进制逆向**：解析 `/data/{fileKey}` 的 MasterGo 私有二进制格式，提取页面/节点索引、完整图层树、几何/自动布局/圆角/阴影模糊/渐变/图片/富文本多色与样式变量
-- **5 分钟 LRU 缓存 + 文件级解析表缓存（`WeakMap<Buffer>`）**：同文件多画板查询跳过全量重扫，100MB 级文件二次查画板压至毫秒级（~3–10ms）
+- **5 分钟内存 LRU + 跨进程磁盘缓存（`fileKey + updateAt` 自动失效）+ `WeakMap<Buffer>` 解析表缓存**：设计稿未变更时重启 IDE/MCP 0 网络下载，同文件多画板二次查询压至 **~3–5ms**
 - **URL 智能解析**：直接粘贴设计稿 URL（含 `?page_id=` / `?layer_id=`）即可使用
 - **`.env` 配置**：开发/测试期可放在根目录 `.env`，正式生产改用环境变量，优先级一致
 
@@ -75,10 +75,12 @@ node dist/index.cjs --cookie "gfsessionid=..." --url https://mastergo.com
 | 工具 | 说明 | 依赖接口 |
 | --- | --- | --- |
 | `get_file_meta` | 文件元信息：名称、团队、项目、fileKey、权限、负责人 | `/api/v1/documents/{id}` |
-| `list_pages` | 文件内全部页面列表（页面 ID + 页面名） | `/data/{fileKey}` 二进制索引 |
+| `list_pages` | 文件内全部页面列表（页面 ID + 页面名，兼容多字节 varint 头与短页面 ID） | `/data/{fileKey}` 二进制索引 |
+| `list_frames` | 轻量画板目录：仅返回指定页面顶层画板/容器的 `id/name/type/w/h/x/y`（低 Token，推荐在 `inspect_frame` 前浏览） | `/data/{fileKey}` 二进制节点树 |
 | `get_file_nodes` | 全量节点索引：全部页面 + 所有名节点的 id/名称（支持按名搜索、限量） | `/data/{fileKey}` 二进制索引（全量下载） |
-| `get_page_tree` | 指定页面节点树：id、名称、类型、父子层级、显隐/蒙版、几何/布局/圆角/填充（纯色/渐变/图片）/描边/阴影模糊与 TEXT 排版（支持 `node` 聚焦、`depth` 限深、默认过滤隐藏层） | `/data/{fileKey}` 二进制节点树解码 |
-| `inspect_frame` | **前端还原首选**：高精度、超低 Token 的单个画板/组件 CSS 嵌套树（紧凑 JSON 默认省 62%，`format="dsl"` 省 78%；CSS 简写边框/阴影/渐变、`fontWeight` 派生、`collapse_icons` 纯矢量小图标折叠、富文本多色 `runs`、图片 `imageRef`；支持 `/goto/xxx?file=...` 短链与缺 `page_id` O(深度) 自动反查） | `/data/{fileKey}` 二进制节点树解码 |
+| `get_page_tree` | 指定页面节点树：id、名称、类型、父子层级、显隐/蒙版、几何/布局/单边描边/裁剪/圆角/填充（纯色/渐变/图片直链+scaleMode）/描边/阴影模糊与 TEXT 排版（支持 `node` 聚焦、`depth` 限深、默认过滤隐藏层） | `/data/{fileKey}` 二进制节点树解码 |
+| `inspect_frame` | **前端还原首选**：高精度、超低 Token 的单个画板/组件 CSS 嵌套树（紧凑 JSON 默认省 62%，`format="dsl"` 省 78%；CSS 简写边框/单边边框/阴影/渐变、`overflow:hidden`、`fontWeight`、`valign`/`decoration`、`collapse_icons` 纯矢量小图标折叠、富文本多色 `runs`、图片直链与 `cover/contain/repeat`；支持 `/goto/xxx?file=...` 短链与缺 `page_id` O(深度) 自动反查） | `/data/{fileKey}` 二进制节点树解码 |
+| `download_image` | 一键下载设计稿图片资产到本地路径（仅限 `image-resource.mastergo.com`，支持 `imageRef`/`imageUrl`/`cover`） | `https://image-resource.mastergo.com/...` |
 | `list_styles` | 文件内颜色样式（PAINT）：id、名称、collection、ukey、**来源文件 `sourceFileId`/`isExternal`**、RGBA（渐变含 **type/stops/手柄**） | `/data/{fileKey}` 二进制样式索引表 + paint 定义表 + 渐变 paint 图元 |
 | `list_text_styles` | 文件内文字样式（TEXT）：id、名称、字体名、字号、行高、字体 hash | `/data/{fileKey}` 二进制样式索引表（`05 03` 子块） |
 | `list_effect_styles` | 文件内效果样式（EFFECT）：id、名称、颜色（含 alpha）、模糊半径、X/Y 偏移、类型、spread | `/data/{fileKey}` 二进制样式索引表 + 效果定义表 |
@@ -132,7 +134,7 @@ node dist/index.cjs --cookie "gfsessionid=..." --url https://mastergo.com
 
 | 命令 | 覆盖 | 前置 |
 | --- | --- | --- |
-| `npm test` → `test:diff` | diff 纯函数自检 | 无（纯内存，任何时候可跑） |
+| `npm test` → `test:unit` + `test:diff` | URL/字节校验/varint 头/字重与 diff 纯内存单测 | 无（纯内存，毫秒级） |
 | `npm run test:regress` | legacy 节点树类型 + 样式基线 | 匿名下载 47MB 公开文件（或 `MG_REGRESS_SRC` 指快照） |
 | `npm run test:styles` | **modern** 颜色/文字/效果/变量/**样式族**对浏览器真值（含值级断言） | 公开样本 `antd_modern` **自动匿名下载 `/data` 并缓存**，CI 必跑；私有样本 `mobile_kit` 需 `.cache/mg_mobile_kit.bin`（**不入库**，缺失只跳过它一个） |
 | `npm run test:fresh` | **现下现解**冒烟：绕过一切快照重新下载，断言页数/节点数精确基线 | 匿名下载 ~101MB。**唯一能发现「服务端 `/data` 格式漂移」的检查**（见「注意事项」的 P0） |
@@ -167,7 +169,7 @@ legacy 与 modern 是**两套 ukey 编码 + 两类样式序号短码**，只测�
 - **GitHub Actions**（`.github/workflows/ci.yml`）：push/PR 触发，依次跑 `npm ci` → `tsc` → `test:diff` → `test:regress` → `test:styles` → `build:bundle` → `test:e2e`。
   两个需要 `/data` 的步骤共用 `actions/cache`（key `mg-bin-v2`，缓存 `~/.cache/mg`）复用二进制快照，**cache 步骤必须排在消费者之前**（此前排在 `test:regress` 之后，等于从未命中过 —— 已修）。
 - **`npm run test:diff`**（`scripts/verify-diff.ts`）：diff 纯函数自检，纯内存、不依赖网络/二进制。
-- **`npm run test:e2e`**（`scripts/e2e-mcp.ts`）：以真实 MCP 客户端身份 spawn `dist/index.cjs`，走 JSON-RPC stdio 全链路——initialize → `tools/list`（断言 12 个工具齐全）→ 依次调用 `get_file_meta` / `list_pages` / `get_page_tree` / `inspect_frame`（含缺 `page` 自动反查） / `diff_files` / `get_file_nodes` / `list_styles` / `list_token_styles`，基于 **Ant Design 5 官方公开文件**（antd5，modern 格式 74 页，无需 Cookie），首次全量下载 ~106MB、进程内缓存复用。
+- **`npm run test:e2e`**（`scripts/e2e-mcp.ts`）：以真实 MCP 客户端身份 spawn `dist/index.cjs`，走 JSON-RPC stdio 全链路——initialize → `tools/list`（断言 14 个工具齐全）→ 依次调用 `get_file_meta` / `list_pages` / `list_frames` / `get_page_tree` / `inspect_frame`（含缺 `page` 自动反查与 `format="dsl"`） / `diff_files` / `get_file_nodes` / `list_styles` / `list_token_styles`，基于 **Ant Design 5 官方公开文件**（antd5，modern 格式 74 页，无需 Cookie）。
   > ⚠️ 脚本启动前会校验 `dist/index.cjs` 是否比 `src/*.ts` 旧（dist/ 已 gitignore）：本地忘记 `build:bundle` 会拿旧产物跑出**看起来像解码坏了**的假失败，现在直接提示重建。
 
 ## 权限说明（重要）

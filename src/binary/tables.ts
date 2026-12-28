@@ -93,22 +93,33 @@ export function getFileTablesCache(buf: Buffer): FileTablesCache {
 // ============================================================================
 
 /** 在 IMAGE paint 块内提取 `0b [01 <scaleMode>] [02 <float|00>] 03 <imageRef>\0` */
-function extractImageRef(buf: Buffer, from: number, stopImg: number): string | undefined {
+function extractImageMeta(
+  buf: Buffer,
+  from: number,
+  stopImg: number,
+): { imageRef?: string; scaleMode?: "FILL" | "FIT" | "TILE" } {
   for (let k = from; k + 6 < stopImg; k++) {
     if (buf[k] !== 0x0b) continue;
     let q = k + 1;
-    if (q + 1 < stopImg && buf[q] === 0x01) q += 2; // 可选 scaleMode
+    let scaleMode: "FILL" | "FIT" | "TILE" | undefined;
+    if (q + 1 < stopImg && buf[q] === 0x01) {
+      const m = buf[q + 1];
+      if (m === 0x00) scaleMode = "FILL";
+      else if (m === 0x01) scaleMode = "FIT";
+      else if (m === 0x04) scaleMode = "TILE";
+      q += 2;
+    }
     if (q + 1 < stopImg && buf[q] === 0x02) {
       q += buf[q + 1] === 0x00 ? 2 : 5;
     }
     if (q + 1 < stopImg && buf[q] === 0x03) {
       const ref = readCstrShort(buf, q + 1, 256);
       if (ref && ref.s.length >= 8 && /^[A-Za-z0-9/._-]+$/.test(ref.s)) {
-        return ref.s;
+        return { imageRef: ref.s, ...(scaleMode ? { scaleMode } : {}) };
       }
     }
   }
-  return undefined;
+  return {};
 }
 
 /** 零分配回溯 `01 <selfId>\0 02 <refId>\0`（结束位置紧邻锚点 `anchorPos`） */
@@ -185,6 +196,7 @@ function buildVisualResourceTables(buf: Buffer): {
       let off08 = -1;
       let paintVisible = true;
       let imageRef: string | undefined;
+      let scaleMode: "FILL" | "FIT" | "TILE" | undefined;
 
       if (a0 === 0x08) {
         paintKind = "SOLID";
@@ -192,7 +204,9 @@ function buildVisualResourceTables(buf: Buffer): {
       } else if (a0 === 0x05 && buf[after + 1] === 0x05) {
         paintKind = "IMAGE";
         if (buf[after + 2] === 0x06 && buf[after + 3] === 0x00) paintVisible = false;
-        imageRef = extractImageRef(buf, after + 2, Math.min(len, after + 160));
+        const meta = extractImageMeta(buf, after + 2, Math.min(len, after + 160));
+        imageRef = meta.imageRef;
+        scaleMode = meta.scaleMode;
       } else if ((a0 === 0x06 && (buf[after + 1] === 0x00 || buf[after + 1] === 0x01)) || a0 === 0x07) {
         let q = after;
         if (buf[q] === 0x06 && (buf[q + 1] === 0x00 || buf[q + 1] === 0x01)) {
@@ -208,7 +222,9 @@ function buildVisualResourceTables(buf: Buffer): {
         if (buf[after + 2] === 0x05 && buf[after + 3] === 0x05) {
           paintKind = "IMAGE";
           if (buf[after + 4] === 0x06 && buf[after + 5] === 0x00) paintVisible = false;
-          imageRef = extractImageRef(buf, after + 6, Math.min(len, after + 160));
+          const meta = extractImageMeta(buf, after + 6, Math.min(len, after + 160));
+          imageRef = meta.imageRef;
+          scaleMode = meta.scaleMode;
         } else {
           const stop08 = Math.min(len - 4, after + 24);
           for (let k = after + 2; k < stop08; k++) {
@@ -227,6 +243,7 @@ function buildVisualResourceTables(buf: Buffer): {
               color: null,
               kind: "IMAGE",
               ...(imageRef ? { imageRef } : {}),
+              ...(scaleMode ? { scaleMode } : {}),
               ...(paintVisible ? {} : { isVisible: false }),
             };
             paintMap.set(ids.selfId, entry);
@@ -656,8 +673,14 @@ export function buildAllTextStyleMap(buf: Buffer): Map<string, InlineTextStyleIn
     if (buf[p] !== 0x05 || buf[p + 1] !== 0x03) continue;
 
     let q = p + 2;
+    let decoration: "UNDERLINE" | "STRIKETHROUGH" | null = null;
     if (buf[q] === 0x02) q += 4;
-    if (buf[q] === 0x01) q += 2;
+    if (buf[q] === 0x01) {
+      const decByte = buf[q + 1];
+      if (decByte === 0x01) decoration = "UNDERLINE";
+      else if (decByte === 0x04) decoration = "STRIKETHROUGH";
+      q += 2;
+    }
 
     let family: string | null = null;
     let postScript: string | null = null;
@@ -704,6 +727,7 @@ export function buildAllTextStyleMap(buf: Buffer): Map<string, InlineTextStyleIn
           fontSize,
           lineHeight: lineHeight ?? validAutoLh,
           letterSpacing,
+          ...(decoration ? { decoration } : {}),
         });
       }
       i = e;

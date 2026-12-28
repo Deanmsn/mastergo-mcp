@@ -4,15 +4,16 @@
 
 ## 现状一句话
 
-**12 个工具**可用：`get_file_meta` / `list_pages` / `get_file_nodes` / `get_page_tree` / `inspect_frame` / `list_styles` / `list_text_styles` / `list_effect_styles` / `list_variables` / `list_token_styles` / `list_components` / `diff_files`。
+**14 个工具**可用：`get_file_meta` / `list_pages` / `list_frames` / `get_file_nodes` / `get_page_tree` / `inspect_frame` / `download_image` / `list_styles` / `list_text_styles` / `list_effect_styles` / `list_variables` / `list_token_styles` / `list_components` / `diff_files`。
 
-- **前端高保真与性能架构升级（2026-12-28）**：
-  - 新增 `inspect_frame` 紧凑 CSS 嵌套树工具（默认紧凑 JSON 省 ~62% Token，`format="dsl"` 省 ~78% Token；CSS 简写 `border`/`shadow`/`blur`/`linear-gradient`、`fontWeight` 自动派生、`collapse_icons` 折叠 ≤64×64 纯矢量小图标、`TEXT` 同名去重、flex 子节点去冗余坐标、图片 `imageRef`、富文本多色 `runs`）；
+- **前端高保真、资产下载与持久化缓存升级（2026-12-28）**：
+  - 新增 `inspect_frame`（紧凑 JSON 省 ~62% Token，`format="dsl"` 省 ~78% Token）、`list_frames`（轻量画板目录）、`download_image`（直连 `https://image-resource.mastergo.com/...` 免 Cookie 下载设计稿图片资产）；
+  - 通过 `ego-browser` 真值全量攻克并落地：`clipsContent`（legacy `09/0a` vs `03` 63/63；modern `05 <0|1> 06 <0|1>` FRAME 33/33）、单边独立描边 `strokeWeights`（`2c 00 2d <t><r><b><l>` + 实例母版回填）、`IMAGE.scaleMode`（`0b 01 00/01/04` → `FILL/FIT/TILE`）+ `imageUrl`、`textAlignVertical`（`1c 08` 内 `02 00/01/02`）、`textDecoration`（`05 03 01 01=UNDERLINE / 04=STRIKETHROUGH`）；
+  - `MasterGoClient` 新增跨进程磁盘缓存（按 `fileKey + updateAt` 自动失效，上限 400MB LRU，可设 `MG_DISK_CACHE=0` 关闭），配合 `WeakMap<Buffer>` 解析表缓存实现重启 0 下载、同文件二次查画板 ~3ms；
   - 兼容 `/goto/xxx?file=<fileId>&page_id=M&layer_id=...` 协作短链、多字节 varint 文件头（`09 <varint> 01 04 02 <00|01> 03`），过滤画板参考线（`GUIDE`）与切图配置（`@2x exportSettings`）幽灵记录，补齐带圆角 legacy GROUP（`1c 07 01 00 04`）与紧凑型 `IMAGE`/`SOLID`；
   - 破解全部 4 种节点效果类型判别式 `05 <n>`（省略/0=`INNER_SHADOW`、1=`DROP_SHADOW`、2=`LAYER_BLUR`、3=`BACKGROUND_BLUR`，legacy 68/68 + modern 90/90 = 158/158 全对），`isMask` 9/9、容器圆角 291/291、变体渐变 19→171、`IMAGE` 填料 69/69 带 `.png` `imageRef`；
   - 修正两项缺陷：收紧全局 `ID_RE` 消除 42k–61k 假 ID 截断（短页 ID 仅白名单放行）；修正 `0e ≈ 1.0` auto 哨兵误作 `lineHeight: 1`；
-  - `src/node-tree.ts` 拆分为 `src/binary/{types,codec,tables,geometry,tree,styles}.ts`，引入 `WeakMap<Buffer>` 文件级缓存与按需子树解码 + `findPageIdForNode` O(深度) 反查，100.9MB `antd_sample.bin` 同文件二次查画板从 **5,602ms 压至 3.6ms**。
-  - 待进一步真值核验项：modern 格式 `clipsContent`、单边独立描边权重、网页端「仅可查看+禁复制」是否存在免费节点/画板缩略图路由（需浏览器 DevTools 抓包验证）。
+  - `src/node-tree.ts` 拆分为 `src/binary/{types,codec,tables,geometry,tree,styles}.ts`，并新增纯内存单测 `npm run test:unit`。
 
 - 节点树：legacy 828/828（0 错判）、modern 容器类型 **已打通（2026-09-23）** —— FRAME/INSTANCE/COMPONENT/GROUP 全对、
   COMPONENT_SET 191/193、容器准确率 **100.0%**（antd5 官方稿，探针34 算法：`05==1` 组件判别式 + CS 树结构 + `1a` 链跟随）；

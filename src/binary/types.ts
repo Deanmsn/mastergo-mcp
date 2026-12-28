@@ -61,6 +61,10 @@ export interface NodePaint {
   gradientHandlePositions?: GradientHandlePosition[];
   /** 图片资源标识（仅 kind==="IMAGE" 且在二进制中解出时存在） */
   imageRef?: string;
+  /** 图片直链 URL（`https://image-resource.mastergo.com/${imageRef}`） */
+  imageUrl?: string;
+  /** 图片缩放模式（`0b 01 <n>`：0=FILL、1=FIT、4=TILE） */
+  scaleMode?: "FILL" | "FIT" | "TILE";
   /** 该填料/描边是否可见（缺省 true；06 00 时为 false） */
   isVisible?: boolean;
 }
@@ -111,6 +115,8 @@ export interface NodeTextRun {
   fontSize: number | null;
   lineHeight: number | null;
   letterSpacing: number | null;
+  /** 文本装饰线（`05 03 01 <n>`：1=UNDERLINE、4=STRIKETHROUGH） */
+  decoration?: "UNDERLINE" | "STRIKETHROUGH" | null;
   /** 该段文本的独立填料颜色（仅富文本多色场景存在） */
   color?: NodeColor | null;
 }
@@ -119,11 +125,15 @@ export interface NodeTextRun {
 export interface NodeText {
   characters: string;
   alignHorizontal: "LEFT" | "CENTER" | "RIGHT";
+  /** 垂直对齐（`1c 08` 内 `02 <n>`：0=TOP、1=CENTER、2=BOTTOM） */
+  alignVertical?: "TOP" | "CENTER" | "BOTTOM";
   fontFamily: string | null;
   fontPostScriptName: string | null;
   fontSize: number | null;
   lineHeight: number | null;
   letterSpacing: number | null;
+  /** 文本装饰线（UNDERLINE / STRIKETHROUGH；NONE 省略或 null） */
+  decoration?: "UNDERLINE" | "STRIKETHROUGH" | null;
   /** 仅当存在多段不同样式的富文本时输出 */
   runs?: NodeTextRun[];
 }
@@ -155,8 +165,12 @@ export interface NodeGeometry {
   effects: NodeEffectItem[];
   /** 描边宽度（紧凑浮点；未解码时为 null） */
   strokeWeight: number | null;
+  /** 四边独立描边宽度 `[top, right, bottom, left]`（来自记录尾 `2d` 字段；四边相等时省略） */
+  strokeWeights?: [number, number, number, number] | null;
   /** 描边对齐（字段 13：01=CENTER、02=INSIDE、03=OUTSIDE；缺省 CENTER） */
   strokeAlign: "CENTER" | "INSIDE" | "OUTSIDE" | null;
+  /** 容器是否超出裁剪（overflow: hidden）；仅在有确定判据的容器上输出 */
+  clipsContent?: boolean;
   /** 布局约束（字段 0b=vertical、0c=horizontal：01=END、03=CENTER、04=SCALE；缺省 START） */
   constraints: { horizontal: string; vertical: string } | null;
   /** 自动布局属性（FRAME/INSTANCE/GROUP 等；无布局块时为 null，实例内部节点尝试回填本文件母版） */
@@ -199,6 +213,7 @@ export interface PaintEntry {
   color: NodeColor | null;
   kind: "SOLID" | "IMAGE" | "GRADIENT" | "UNKNOWN";
   imageRef?: string;
+  scaleMode?: "FILL" | "FIT" | "TILE";
   isVisible?: boolean;
 }
 
@@ -208,6 +223,7 @@ export interface InlineTextStyleInfo {
   fontSize: number | null;
   lineHeight: number | null;
   letterSpacing: number | null;
+  decoration?: "UNDERLINE" | "STRIKETHROUGH" | null;
 }
 
 /** 单个 `01 <id>\0` 原始节点记录元数据 */

@@ -24,11 +24,13 @@ import path from "node:path";
 import axios from "axios";
 import { parsePageBlocks } from "../src/page-index.ts";
 import {
+  findPageIdForNode,
   listLocalPaintStyles,
   listLocalTextStyles,
   listLocalEffectStyles,
   listLocalVariables,
   listTokenStyles,
+  parsePageTree,
 } from "../src/node-tree.ts";
 
 /** 真值里的族键（浏览器 getLocalXxxStyles 去掉前缀）→ 本实现的 type 名。 */
@@ -206,6 +208,56 @@ for (const s of SAMPLES) {
       totalFail += checkTokenStyles(s, JSON.parse(readFileSync(tf, "utf8")), buf);
     }
   }
+  if (s.key === "antd_modern") {
+    totalFail += checkModernNodeFidelity(buf);
+  }
+}
+
+/** modern 样本新增节点级字段守卫：单边描边 / clipsContent / IMAGE scaleMode / textAlignVertical / textDecoration */
+function checkModernNodeFidelity(buf: Buffer): number {
+  let fail = 0;
+  const bad = (m: string) => { console.log("  ❌ " + m); fail++; };
+
+  // 8:51670 页含 Table 单边描边与 UNDERLINE / STRIKETHROUGH / clipsContent / textAlignVertical
+  const tTable = parsePageTree(buf, "8:51670");
+  const byId = new Map(tTable.nodes.map((n) => [n.id, n]));
+
+  const sw1 = byId.get("8:95519")?.geometry?.strokeWeights;
+  const sw2 = byId.get("8:95520")?.geometry?.strokeWeights;
+  const swInst = byId.get("8:016107/8:95519")?.geometry?.strokeWeights;
+  if (JSON.stringify(sw1) !== JSON.stringify([0, 0, 1, 0])) bad(`单边描边 8:95519 got=${JSON.stringify(sw1)} want=[0,0,1,0]`);
+  if (JSON.stringify(sw2) !== JSON.stringify([0, 0.5, 0, 0.5])) bad(`单边描边 8:95520 got=${JSON.stringify(sw2)} want=[0,0.5,0,0.5]`);
+  if (JSON.stringify(swInst) !== JSON.stringify([0, 0, 1, 0])) bad(`实例母版单边描边回填 8:016107/8:95519 got=${JSON.stringify(swInst)}`);
+
+  if (byId.get("8:85361")?.geometry?.clipsContent !== false) bad(`clipsContent 8:85361 应为 false`);
+  const tUnder = byId.get("8:85367")?.text;
+  if (tUnder?.decoration !== "UNDERLINE") bad(`textDecoration 8:85367 got=${tUnder?.decoration} want=UNDERLINE`);
+  const tStrike = byId.get("8:045368/8:020775")?.text;
+  if (tStrike?.decoration !== "STRIKETHROUGH") bad(`textDecoration 8:045368/8:020775 got=${tStrike?.decoration} want=STRIKETHROUGH`);
+  if (tStrike?.alignVertical !== "CENTER") bad(`textAlignVertical 8:045368/8:020775 got=${tStrike?.alignVertical} want=CENTER`);
+
+  // 精准断言 IMAGE scaleMode（FILL / FIT / TILE）与 imageUrl 直链
+  const imgExpects: Array<[string, "FILL" | "FIT" | "TILE"]> = [
+    ["0:9809", "FILL"],
+    ["159:76715", "FIT"],
+    ["0:49807", "TILE"],
+  ];
+  const modes = new Set<string>();
+  let urlOk = 0;
+  for (const [nid, wantMode] of imgExpects) {
+    const pid = findPageIdForNode(buf, nid);
+    if (!pid) { bad(`IMAGE 样本 ${nid} 未定位到所属页面`); continue; }
+    const tr = parsePageTree(buf, pid);
+    const node = tr.nodes.find((n) => n.id === nid);
+    const imgFill = node?.geometry.fills.find((f) => f.kind === "IMAGE");
+    if (!imgFill) { bad(`IMAGE 样本 ${nid} 未解出 IMAGE fill`); continue; }
+    if (imgFill.scaleMode !== wantMode) bad(`IMAGE ${nid} scaleMode got=${imgFill.scaleMode} want=${wantMode}`);
+    else modes.add(imgFill.scaleMode);
+    if (imgFill.imageUrl?.startsWith("https://image-resource.mastergo.com/")) urlOk++;
+    else bad(`IMAGE ${nid} 缺少合法 imageUrl: ${imgFill.imageUrl}`);
+  }
+  console.log(`  ${fail === 0 ? "✅" : "❌"} modern 节点高保真守卫（单边描边/clipsContent/下划线/删除线/垂直对齐/IMAGE url=${urlOk}/3 modes=${[...modes].join(",")}）`);
+  return fail;
 }
 
 /** 布局网格对象（GRID 族的值载体，浏览器 `layoutGrids[]`）。 */

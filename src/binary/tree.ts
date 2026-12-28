@@ -10,7 +10,13 @@
 
 import { parsePageBlocks } from "../page-index.js";
 import { ID_RE, isStrictNodeIdBytes, plausibleTag, readCstr } from "./codec.js";
-import { parseAutoLayout, parseNodeFlags, parseNodeGeometry, parseTextNode } from "./geometry.js";
+import {
+  parseAutoLayout,
+  parseIndividualStrokeWeights,
+  parseNodeFlags,
+  parseNodeGeometry,
+  parseTextNode,
+} from "./geometry.js";
 import { getAllTextStyleMap, getGradientTable, getNodeEffectTable, getPaintTable } from "./tables.js";
 import type {
   LocalComponent,
@@ -215,6 +221,8 @@ interface NodeGraph {
   anchoredTo: Map<string, string[]>;
   /** 按需缓存的母版 autoLayout，供实例内部节点回填 */
   masterAutoLayoutCache: Map<string, NodeAutoLayout | null>;
+  /** 按需缓存的母版单边描边，供实例内部节点回填 */
+  masterStrokeWeightsCache: Map<string, [number, number, number, number] | null>;
 }
 
 const nodeGraphCache = new WeakMap<Buffer, NodeGraph>();
@@ -344,11 +352,11 @@ function buildNodeGraph(buf: Buffer, extraShortPageId?: string): NodeGraph {
     }
   }
 
-  // 预建父子映射（byPos 已按字节偏移升序，故 push 即有序；跳过画板参考线 GUIDE）
+  // 预建父子映射（byPos 已按字节偏移升序，故 push 即有序；跳过画板参考线 GUIDE 与页面根自身）
   const childrenByParent = new Map<string, string[]>();
   const anchoredTo = new Map<string, string[]>();
   for (const r of byPos) {
-    if (r.isGuide) continue;
+    if (r.isGuide || pageIdSet.has(r.id)) continue;
     if (r.parent !== null) {
       if (r.parent === r.id) continue;
       const arr = childrenByParent.get(r.parent);
@@ -372,6 +380,7 @@ function buildNodeGraph(buf: Buffer, extraShortPageId?: string): NodeGraph {
     childrenByParent,
     anchoredTo,
     masterAutoLayoutCache: new Map(),
+    masterStrokeWeightsCache: new Map(),
   };
 }
 
@@ -485,30 +494,50 @@ export function parsePageTree(buf: Buffer, pageId: string): PageTree {
     tnodes.set(id, node);
   }
 
-  // 3. 实例内部节点母版 autoLayout 回填（支持跨页母版，按需解析并缓存）
+  // 3. 实例内部节点母版回填（autoLayout + 单边描边 strokeWeights，支持跨页母版按需缓存）
   for (const node of tnodes.values()) {
-    if (node.geometry.autoLayout !== null) continue;
     const slash = node.id.lastIndexOf("/");
     if (slash < 0) continue;
     const masterId = node.id.slice(slash + 1);
-    const inPageMaster = tnodes.get(masterId);
-    if (inPageMaster?.geometry.autoLayout) {
-      node.geometry.autoLayout = { ...inPageMaster.geometry.autoLayout };
-      continue;
-    }
-    let masterAl = graph.masterAutoLayoutCache.get(masterId);
-    if (masterAl === undefined) {
-      const mRec = graph.byId.get(masterId);
-      if (mRec) {
-        const mEnd = graph.geomEnd.get(masterId) ?? buf.length;
-        masterAl = parseAutoLayout(buf, mRec.geomPos, mEnd);
+
+    if (node.geometry.autoLayout === null) {
+      const inPageMaster = tnodes.get(masterId);
+      if (inPageMaster?.geometry.autoLayout) {
+        node.geometry.autoLayout = { ...inPageMaster.geometry.autoLayout };
       } else {
-        masterAl = null;
+        let masterAl = graph.masterAutoLayoutCache.get(masterId);
+        if (masterAl === undefined) {
+          const mRec = graph.byId.get(masterId);
+          if (mRec) {
+            const mEnd = graph.geomEnd.get(masterId) ?? buf.length;
+            masterAl = parseAutoLayout(buf, mRec.geomPos, mEnd);
+          } else {
+            masterAl = null;
+          }
+          graph.masterAutoLayoutCache.set(masterId, masterAl);
+        }
+        if (masterAl) node.geometry.autoLayout = { ...masterAl };
       }
-      graph.masterAutoLayoutCache.set(masterId, masterAl);
     }
-    if (masterAl) {
-      node.geometry.autoLayout = { ...masterAl };
+
+    if (!node.geometry.strokeWeights && node.geometry.strokes.length > 0) {
+      const inPageMaster = tnodes.get(masterId);
+      if (inPageMaster?.geometry.strokeWeights) {
+        node.geometry.strokeWeights = [...inPageMaster.geometry.strokeWeights];
+      } else {
+        let masterSw = graph.masterStrokeWeightsCache.get(masterId);
+        if (masterSw === undefined) {
+          const mRec = graph.byId.get(masterId);
+          if (mRec) {
+            const mEnd = graph.geomEnd.get(masterId) ?? buf.length;
+            masterSw = parseIndividualStrokeWeights(buf, mRec.geomPos, mEnd);
+          } else {
+            masterSw = null;
+          }
+          graph.masterStrokeWeightsCache.set(masterId, masterSw);
+        }
+        if (masterSw) node.geometry.strokeWeights = [...masterSw];
+      }
     }
   }
 

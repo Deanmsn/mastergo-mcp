@@ -64,9 +64,11 @@ const FILE_KEY = "010e341a-0eae-49c9-a538-87932df0307d";
 const ALL_TOOLS = [
   "get_file_meta",
   "list_pages",
+  "list_frames",
   "get_file_nodes",
   "get_page_tree",
   "inspect_frame",
+  "download_image",
   "list_styles",
   "list_text_styles",
   "list_effect_styles",
@@ -157,7 +159,7 @@ async function main(): Promise<void> {
   check(!!init.result?.capabilities?.tools, "initialize 返回 capabilities.tools");
   c.notify("notifications/initialized");
 
-  // 2. tools/list —— 断言 12 个工具全部注册
+  // 2. tools/list —— 断言 14 个工具全部注册
   const list = await c.send("tools/list");
   const names = (list.result?.tools ?? []).map((t: any) => t.name).sort();
   check(
@@ -232,7 +234,15 @@ async function main(): Promise<void> {
   );
   check(oneFam.styles?.every((s: any) => s.type === "SPACING"), `family=SPACING 过滤生效（${oneFam.styles?.length} 条）`);
 
-  // 10. inspect_frame（紧凑嵌套树 + 缺 page 自动反查所属页面）
+  // 10. list_frames + inspect_frame（紧凑嵌套树 + 缺 page 自动反查 + DSL 模式）
+  const frames = callResult(
+    await c.send("tools/call", { name: "list_frames", arguments: { file: FILE_ID, page: p1.id } })
+  );
+  check(
+    frames.source === "web-data-frame-list" && Array.isArray(frames.frames) && frames.frames.length > 0,
+    `list_frames 返回 ${frames.frames?.length} 个顶层画板`
+  );
+
   const inspected = callResult(
     await c.send("tools/call", { name: "inspect_frame", arguments: { file: FILE_ID, page: p1.id, depth: 3 } })
   );
