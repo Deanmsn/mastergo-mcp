@@ -1,6 +1,6 @@
 /**
  * 端到端验证：以真实 MCP 客户端身份，通过 JSON-RPC over stdio 与打包产物
- * `dist/index.cjs` 通信，把 10 个工具的关键路径全部走一遍。
+ * `dist/index.cjs` 通信，把 12 个工具的关键路径全部走一遍。
  *
  * 运行：
  *   npm run build:bundle   # 先确保 dist/index.cjs 是最新产物
@@ -34,9 +34,17 @@ function assertBundleFresh(): void {
   }
   const bundleTime = statSync(BUNDLE).mtimeMs;
   const srcDir = path.join(ROOT, "src");
-  const stale = readdirSync(srcDir)
-    .filter((f) => f.endsWith(".ts"))
-    .map((f) => ({ f, t: statSync(path.join(srcDir, f)).mtimeMs }))
+  const collectTs = (dir: string): string[] => {
+    const out: string[] = [];
+    for (const ent of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, ent.name);
+      if (ent.isDirectory()) out.push(...collectTs(full));
+      else if (ent.name.endsWith(".ts")) out.push(full);
+    }
+    return out;
+  };
+  const stale = collectTs(srcDir)
+    .map((full) => ({ f: path.relative(ROOT, full), t: statSync(full).mtimeMs }))
     .filter((s) => s.t > bundleTime);
   if (stale.length > 0) {
     console.error(
@@ -58,6 +66,7 @@ const ALL_TOOLS = [
   "list_pages",
   "get_file_nodes",
   "get_page_tree",
+  "inspect_frame",
   "list_styles",
   "list_text_styles",
   "list_effect_styles",
@@ -148,7 +157,7 @@ async function main(): Promise<void> {
   check(!!init.result?.capabilities?.tools, "initialize 返回 capabilities.tools");
   c.notify("notifications/initialized");
 
-  // 2. tools/list —— 断言 10 个工具全部注册
+  // 2. tools/list —— 断言 12 个工具全部注册
   const list = await c.send("tools/list");
   const names = (list.result?.tools ?? []).map((t: any) => t.name).sort();
   check(
@@ -222,6 +231,34 @@ async function main(): Promise<void> {
     await c.send("tools/call", { name: "list_token_styles", arguments: { file: FILE_ID, family: "SPACING" } })
   );
   check(oneFam.styles?.every((s: any) => s.type === "SPACING"), `family=SPACING 过滤生效（${oneFam.styles?.length} 条）`);
+
+  // 10. inspect_frame（紧凑嵌套树 + 缺 page 自动反查所属页面）
+  const inspected = callResult(
+    await c.send("tools/call", { name: "inspect_frame", arguments: { file: FILE_ID, page: p1.id, depth: 3 } })
+  );
+  check(inspected.source === "web-data-inspect-frame", "inspect_frame source 正确");
+  check(inspected.rootId === p1.id && inspected.tree?.id === p1.id, `inspect_frame rootId=${inspected.rootId}`);
+  check(Array.isArray(inspected.tree?.children) && inspected.tree.children.length > 0, "inspect_frame 嵌套 children 非空");
+
+  const sampleChildId = inspected.tree.children[0].id as string;
+  const tAuto0 = Date.now();
+  const autoLocated = callResult(
+    await c.send("tools/call", { name: "inspect_frame", arguments: { file: FILE_ID, node: sampleChildId, depth: 2 } })
+  );
+  const autoMs = Date.now() - tAuto0;
+  check(
+    autoLocated.pageId === p1.id && autoLocated.rootId === sampleChildId && autoLocated.tree?.id === sampleChildId,
+    `inspect_frame 缺 page 自动反查 node=${sampleChildId} -> page=${autoLocated.pageId}（耗时 ${autoMs}ms）`
+  );
+  const dslMsg = await c.send("tools/call", {
+    name: "inspect_frame",
+    arguments: { file: FILE_ID, page: p1.id, node: sampleChildId, depth: 2, format: "dsl" },
+  });
+  const dslText = dslMsg.result?.content?.find((x: any) => x.type === "text")?.text ?? "";
+  check(
+    dslText.startsWith("# ") && dslText.includes(sampleChildId),
+    `inspect_frame format=dsl 输出正常（${dslText.length} 字节）`
+  );
 
   c.kill();
   console.log(failed === 0 ? "\nPASS: e2e 全链路验证通过" : `\nFAIL: ${failed} 项失败`);

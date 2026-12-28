@@ -2,11 +2,12 @@
  * MCP 工具实现（基于 MasterGo **网页接口**自研，不依赖官方 MCP 网关 /mcp/*）。
  *
  * 认证：浏览器 Cookie（MG_COOKIE）即可；无需付费席位 / 个人访问令牌。
- * 当前已实现（10 个）：
+ * 当前已实现（12 个）：
  *   - get_file_meta：文件元信息（/api/v1/documents/{id}）
  *   - list_pages：页面列表（解析 /data/{fileKey} 私有二进制索引）
  *   - get_file_nodes：全量节点索引（页面 + 全部名节点的 id/名称，可搜索过滤）
- *   - get_page_tree：节点树（父子层级 + 类型 + 几何/布局属性 + 颜色/描边）
+ *   - get_page_tree：节点树（父子层级 + 类型 + 几何/布局属性 + 颜色/描边/阴影/文本）
+ *   - inspect_frame：高精度、低 Token 单个画板/组件 CSS 嵌套树（前端还原首选）
  *   - list_styles：文件内颜色样式（PAINT）
  *   - list_text_styles：文件内文字样式（TEXT）
  *   - list_effect_styles：文件内效果样式（EFFECT，阴影/模糊）
@@ -34,9 +35,367 @@ export interface ToolDef {
   run: (client: MasterGoClient, args: Record<string, unknown>) => Promise<string>;
 }
 
-function normalize(fileIdOrUrl: string): { fileId: string; layerId?: string } {
+function normalize(fileIdOrUrl: string): {
+  fileId: string;
+  pageId?: string;
+  targetLayerId?: string;
+  layerId?: string;
+} {
   if (/^https?:\/\//.test(fileIdOrUrl)) return extractIdsFromUrl(fileIdOrUrl);
   return { fileId: fileIdOrUrl };
+}
+
+function roundNum(v: number): number {
+  return Math.round(v * 100) / 100;
+}
+
+function formatCssColor(c: { r: number; g: number; b: number; a: number } | null | undefined): string | null {
+  if (!c) return null;
+  const r = Math.max(0, Math.min(255, Math.round(c.r * 255)));
+  const g = Math.max(0, Math.min(255, Math.round(c.g * 255)));
+  const b = Math.max(0, Math.min(255, Math.round(c.b * 255)));
+  const a = roundNum(c.a);
+  if (a >= 0.999) {
+    return "#" + [r, g, b].map((x) => x.toString(16).padStart(2, "0")).join("").toUpperCase();
+  }
+  return `rgba(${r}, ${g}, ${b}, ${a})`;
+}
+
+function computeGradientAngleDeg(handles: Array<{ x: number; y: number }> | undefined): number | undefined {
+  if (!Array.isArray(handles) || handles.length < 2) return undefined;
+  const dx = handles[1].x - handles[0].x;
+  const dy = handles[1].y - handles[0].y;
+  if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) return undefined;
+  const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 90 + 360) % 360;
+  return roundNum(deg);
+}
+
+function inferFontWeight(fontName: string | null | undefined): number | undefined {
+  if (!fontName) return undefined;
+  const s = fontName.toLowerCase();
+  if (/black|heavy|超黑/.test(s)) return 900;
+  if (/extrabold|ultrabold/.test(s)) return 800;
+  if (/(^|[-_\s])bold|粗体/.test(s)) return 700;
+  if (/semibold|demibold|中粗/.test(s)) return 600;
+  if (/medium|中黑/.test(s)) return 500;
+  if (/extralight|ultralight|纤细/.test(s)) return 200;
+  if (/light|细体/.test(s)) return 300;
+  if (/thin|hairline|极细/.test(s)) return 100;
+  if (/regular|normal|book|常规/.test(s)) return 400;
+  return undefined;
+}
+
+function formatPaintsCompact(paints: any[]): unknown[] {
+  const out: unknown[] = [];
+  for (const p of paints || []) {
+    if (p.isVisible === false) continue;
+    if (p.kind === "SOLID" && p.color) {
+      const hex = formatCssColor(p.color);
+      if (hex) out.push(hex);
+    } else if (p.kind === "GRADIENT" && Array.isArray(p.gradientStops)) {
+      const gradType = p.type || "GRADIENT_LINEAR";
+      const stopParts = p.gradientStops.map((s: any) => `${formatCssColor(s.color)} ${Math.round(s.position * 100)}%`);
+      if (gradType === "GRADIENT_LINEAR") {
+        const angle = computeGradientAngleDeg(p.gradientHandlePositions);
+        out.push(
+          angle !== undefined
+            ? `linear-gradient(${angle}deg, ${stopParts.join(", ")})`
+            : `linear-gradient(${stopParts.join(", ")})`
+        );
+      } else {
+        const gradOut: Record<string, unknown> = {
+          type: gradType,
+          stops: p.gradientStops.map((s: any) => ({
+            pos: roundNum(s.position),
+            color: formatCssColor(s.color),
+          })),
+        };
+        if (Array.isArray(p.gradientHandlePositions) && p.gradientHandlePositions.length > 0) {
+          gradOut.handles = p.gradientHandlePositions.map((h: any) => ({
+            x: roundNum(h.x),
+            y: roundNum(h.y),
+          }));
+        }
+        out.push(gradOut);
+      }
+    } else if (p.kind === "IMAGE") {
+      out.push(p.imageRef ? `image(${p.imageRef})` : `image(${p.refId})`);
+    }
+  }
+  return out;
+}
+
+const PURE_VECTOR_TYPES = new Set(["PEN", "ELLIPSE", "LINE", "RECTANGLE", "BOOLEAN_OPERATION"]);
+
+/** 判断容器是否为纯矢量小图标（≤64×64、无文本/图片/自动布局、全矢量叶节点），可折叠为单个 ICON 节省 Token */
+function tryCollapseIcon(
+  n: any,
+  metaById: Map<string, any>,
+  children: Record<string, any[]>,
+  includeHidden: boolean
+): { shapes: number; color?: string } | null {
+  if (n.type !== "GROUP" && n.type !== "FRAME" && n.type !== "INSTANCE") return null;
+  const g = n.geometry || {};
+  if (typeof g.width !== "number" || typeof g.height !== "number") return null;
+  if (g.width <= 0 || g.height <= 0 || g.width > 64 || g.height > 64) return null;
+  if (g.autoLayout && g.autoLayout.flexMode && g.autoLayout.flexMode !== "NONE") return null;
+  const directKids = (children[n.id] ?? []).filter((c: any) => {
+    const m = metaById.get(c.id);
+    return m && (includeHidden || m.isVisible !== false);
+  });
+  if (directKids.length === 0) return null;
+
+  let shapes = 0;
+  let primaryColor: string | undefined;
+  const stack = [...directKids];
+  while (stack.length) {
+    const cur = metaById.get(stack.pop().id);
+    if (!cur || (!includeHidden && cur.isVisible === false)) continue;
+    if (cur.type === "TEXT") return null;
+    const cg = cur.geometry || {};
+    if ((cg.fills || []).some((f: any) => f.kind === "IMAGE")) return null;
+    const subKids = (children[cur.id] ?? []).filter((k: any) => {
+      const m = metaById.get(k.id);
+      return m && (includeHidden || m.isVisible !== false);
+    });
+    if (subKids.length > 0) {
+      if (cur.type !== "GROUP" && cur.type !== "FRAME" && cur.type !== "BOOLEAN_OPERATION" && cur.type !== "INSTANCE") {
+        return null;
+      }
+      for (const sk of subKids) stack.push(sk);
+    } else {
+      if (!PURE_VECTOR_TYPES.has(cur.type)) return null;
+      shapes++;
+      if (!primaryColor) {
+        const fills = formatPaintsCompact(cg.fills);
+        if (typeof fills[0] === "string") primaryColor = fills[0];
+        else {
+          const strokes = formatPaintsCompact(cg.strokes);
+          if (typeof strokes[0] === "string") primaryColor = strokes[0];
+        }
+      }
+    }
+  }
+  return shapes >= 2 ? { shapes, ...(primaryColor ? { color: primaryColor } : {}) } : null;
+}
+
+function formatNodeCompact(
+  id: string,
+  metaById: Map<string, any>,
+  children: Record<string, any[]>,
+  depth: number,
+  maxDepth: number,
+  includeHidden: boolean,
+  collapseIcons: boolean,
+  parentIsFlex = false
+): Record<string, unknown> | null {
+  const n = metaById.get(id);
+  if (!n) return null;
+  if (!includeHidden && n.isVisible === false) return null;
+
+  const g = n.geometry || {};
+
+  // 纯矢量小图标折叠（仅对非根节点生效，避免把用户显式查询的图标根节点自身折掉）
+  if (collapseIcons && depth > 0) {
+    const icon = tryCollapseIcon(n, metaById, children, includeHidden);
+    if (icon) {
+      const iconItem: Record<string, unknown> = {
+        id: n.id,
+        name: n.name,
+        type: "ICON",
+        w: roundNum(g.width),
+        h: roundNum(g.height),
+      };
+      if (!parentIsFlex) {
+        if (typeof g.x === "number" && g.x !== 0) iconItem.x = roundNum(g.x);
+        if (typeof g.y === "number" && g.y !== 0) iconItem.y = roundNum(g.y);
+      }
+      if (icon.color) iconItem.color = icon.color;
+      iconItem.shapes = icon.shapes;
+      return iconItem;
+    }
+  }
+
+  const item: Record<string, unknown> = {
+    id: n.id,
+    type: n.type,
+  };
+  // TEXT 节点名称与正文一致时省略 name，避免长文案双倍占 Token
+  if (n.name && !(n.type === "TEXT" && n.text?.characters && n.name === n.text.characters)) {
+    item.name = n.name;
+  }
+  if (n.isVisible === false) item.visible = false;
+  if (n.isMask) item.isMask = true;
+
+  if (!parentIsFlex) {
+    if (typeof g.x === "number" && g.x !== 0) item.x = roundNum(g.x);
+    if (typeof g.y === "number" && g.y !== 0) item.y = roundNum(g.y);
+  }
+  if (typeof g.width === "number") item.w = roundNum(g.width);
+  if (typeof g.height === "number") item.h = roundNum(g.height);
+  if (typeof g.opacity === "number" && g.opacity < 0.999) item.opacity = roundNum(g.opacity);
+  if (typeof g.rotation === "number" && Math.abs(g.rotation) > 0.01) item.rotation = roundNum(g.rotation);
+  if (g.cornerRadius !== null && g.cornerRadius !== undefined) {
+    item.radius = Array.isArray(g.cornerRadius) ? g.cornerRadius.map(roundNum) : roundNum(g.cornerRadius);
+  }
+
+  const fills = formatPaintsCompact(g.fills);
+  if (fills.length > 0) {
+    if (n.type === "TEXT") {
+      item.color = fills.length === 1 ? fills[0] : fills;
+    } else {
+      item.bg = fills.length === 1 ? fills[0] : fills;
+    }
+  }
+
+  const strokes = formatPaintsCompact(g.strokes);
+  if (strokes.length > 0 && g.strokeWeight !== 0) {
+    const sw = roundNum(g.strokeWeight ?? 1);
+    const align = g.strokeAlign ?? "CENTER";
+    if (strokes.length === 1 && typeof strokes[0] === "string") {
+      item.border = align === "CENTER" ? `${sw}px solid ${strokes[0]}` : `${sw}px solid ${strokes[0]} (${align})`;
+    } else {
+      item.border = { width: sw, align, color: strokes };
+    }
+  }
+
+  const visEffects = (g.effects || []).filter((e: any) => e.isVisible !== false);
+  const shadows = visEffects.filter((e: any) => e.type !== "LAYER_BLUR" && e.type !== "BACKGROUND_BLUR");
+  const blurs = visEffects.filter((e: any) => e.type === "LAYER_BLUR" || e.type === "BACKGROUND_BLUR");
+  if (shadows.length > 0) {
+    const formatted = shadows.map((e: any) => {
+      const inset = e.type === "INNER_SHADOW" ? "inset " : "";
+      const ox = roundNum(e.offsetX ?? 0);
+      const oy = roundNum(e.offsetY ?? 0);
+      const bl = roundNum(e.radius ?? 0);
+      const sp = roundNum(e.spread ?? 0);
+      const col = formatCssColor(e.color) ?? "rgba(0, 0, 0, 0.2)";
+      return sp !== 0 ? `${inset}${ox}px ${oy}px ${bl}px ${sp}px ${col}` : `${inset}${ox}px ${oy}px ${bl}px ${col}`;
+    });
+    item.shadow = formatted.length === 1 ? formatted[0] : formatted;
+  }
+  if (blurs.length > 0) {
+    const formatted = blurs.map((e: any) =>
+      e.type === "BACKGROUND_BLUR" ? `backdrop-blur(${roundNum(e.radius ?? 0)}px)` : `blur(${roundNum(e.radius ?? 0)}px)`
+    );
+    item.blur = formatted.length === 1 ? formatted[0] : formatted;
+  }
+
+  const isFlexContainer = !!(g.autoLayout && g.autoLayout.flexMode && g.autoLayout.flexMode !== "NONE");
+  if (isFlexContainer) {
+    const al = g.autoLayout;
+    const layout: Record<string, unknown> = { dir: al.flexMode === "HORIZONTAL" ? "row" : "column" };
+    if (al.itemSpacing) layout.gap = roundNum(al.itemSpacing);
+    const pt = al.paddingTop ?? 0;
+    const pr = al.paddingRight ?? 0;
+    const pb = al.paddingBottom ?? 0;
+    const pl = al.paddingLeft ?? 0;
+    if (pt || pr || pb || pl) {
+      layout.padding =
+        pt === pr && pr === pb && pb === pl ? roundNum(pt) : [roundNum(pt), roundNum(pr), roundNum(pb), roundNum(pl)];
+    }
+    if (al.mainAxisAlignItems && al.mainAxisAlignItems !== "FLEX_START") layout.justify = al.mainAxisAlignItems;
+    if (al.crossAxisAlignItems && al.crossAxisAlignItems !== "FLEX_START") layout.align = al.crossAxisAlignItems;
+    if (al.mainAxisSizingMode) layout.mainSize = al.mainAxisSizingMode;
+    if (al.crossAxisSizingMode) layout.crossSize = al.crossAxisSizingMode;
+    item.layout = layout;
+  }
+
+  if (n.text) {
+    const t = n.text;
+    const textOut: Record<string, unknown> = { characters: t.characters };
+    if (t.fontSize !== null) textOut.fontSize = roundNum(t.fontSize);
+    if (t.lineHeight !== null) textOut.lineHeight = roundNum(t.lineHeight);
+    const fontName = t.fontPostScriptName || t.fontFamily;
+    if (fontName) {
+      textOut.font = fontName;
+      const fw = inferFontWeight(fontName);
+      if (fw !== undefined && fw !== 400) textOut.fontWeight = fw;
+    }
+    if (t.alignHorizontal && t.alignHorizontal !== "LEFT") textOut.align = t.alignHorizontal;
+    if (t.letterSpacing) textOut.letterSpacing = roundNum(t.letterSpacing);
+    if (Array.isArray(t.runs) && t.runs.length > 1) {
+      textOut.runs = t.runs.map((r: any) => {
+        const ro: Record<string, unknown> = { text: r.text };
+        if (r.fontSize !== null) ro.fontSize = roundNum(r.fontSize);
+        if (r.lineHeight !== null) ro.lineHeight = roundNum(r.lineHeight);
+        const rf = r.fontPostScriptName || r.fontFamily;
+        if (rf) {
+          ro.font = rf;
+          const rfw = inferFontWeight(rf);
+          if (rfw !== undefined && rfw !== 400) ro.fontWeight = rfw;
+        }
+        if (r.letterSpacing) ro.letterSpacing = roundNum(r.letterSpacing);
+        if (r.color) {
+          const hex = formatCssColor(r.color);
+          if (hex) ro.color = hex;
+        }
+        return ro;
+      });
+    }
+    item.text = textOut;
+  }
+
+  if (depth < maxDepth) {
+    const kids: Record<string, unknown>[] = [];
+    for (const c of children[id] ?? []) {
+      const child = formatNodeCompact(c.id, metaById, children, depth + 1, maxDepth, includeHidden, collapseIcons, isFlexContainer);
+      if (child) kids.push(child);
+    }
+    if (kids.length > 0) item.children = kids;
+  }
+  return item;
+}
+
+/** 将 inspect_frame 树渲染为超紧凑缩进 DSL（较 JSON 再省 ~40–50% Token） */
+function renderCompactDsl(node: Record<string, unknown>, indent = 0): string {
+  const pad = "  ".repeat(indent);
+  const parts: string[] = [`${node.type ?? "NODE"} ${node.id}`];
+  if (node.name) parts.push(JSON.stringify(node.name));
+  if (node.w !== undefined || node.h !== undefined) parts.push(`${node.w ?? "?"}x${node.h ?? "?"}`);
+  if (node.x !== undefined || node.y !== undefined) parts.push(`@(${node.x ?? 0},${node.y ?? 0})`);
+  if (node.visible === false) parts.push("hidden");
+  if (node.isMask) parts.push("mask");
+  if (node.opacity !== undefined) parts.push(`op:${node.opacity}`);
+  if (node.rotation !== undefined) parts.push(`rot:${node.rotation}deg`);
+  if (node.radius !== undefined) parts.push(`r:${Array.isArray(node.radius) ? node.radius.join("/") : node.radius}`);
+  if (node.bg !== undefined) parts.push(`bg:${typeof node.bg === "string" ? node.bg : JSON.stringify(node.bg)}`);
+  if (node.color !== undefined) parts.push(`c:${typeof node.color === "string" ? node.color : JSON.stringify(node.color)}`);
+  if (node.border !== undefined) parts.push(`bd:${typeof node.border === "string" ? node.border : JSON.stringify(node.border)}`);
+  if (node.shadow !== undefined) parts.push(`sh:${typeof node.shadow === "string" ? node.shadow : JSON.stringify(node.shadow)}`);
+  if (node.blur !== undefined) parts.push(`blur:${typeof node.blur === "string" ? node.blur : JSON.stringify(node.blur)}`);
+  if (node.shapes !== undefined) parts.push(`shapes:${node.shapes}`);
+  if (node.layout) {
+    const l = node.layout as Record<string, unknown>;
+    const lp = [String(l.dir)];
+    if (l.gap !== undefined) lp.push(`gap:${l.gap}`);
+    if (l.padding !== undefined) lp.push(`p:${Array.isArray(l.padding) ? l.padding.join("/") : l.padding}`);
+    if (l.justify) lp.push(`jc:${l.justify}`);
+    if (l.align) lp.push(`ai:${l.align}`);
+    parts.push(`flex(${lp.join(",")})`);
+  }
+  if (node.text) {
+    const t = node.text as Record<string, unknown>;
+    const tp: string[] = [];
+    if (t.fontSize !== undefined) tp.push(`fs:${t.fontSize}`);
+    if (t.lineHeight !== undefined) tp.push(`lh:${t.lineHeight}`);
+    if (t.fontWeight !== undefined) tp.push(`fw:${t.fontWeight}`);
+    if (t.font) tp.push(`ff:${t.font}`);
+    if (t.align) tp.push(`ta:${t.align}`);
+    if (t.letterSpacing) tp.push(`ls:${t.letterSpacing}`);
+    parts.push(tp.join(" "));
+    parts.push(`text=${JSON.stringify(t.characters)}`);
+    if (Array.isArray(t.runs)) {
+      parts.push(`runs=${JSON.stringify(t.runs)}`);
+    }
+  }
+  const lines = [`${pad}${parts.filter(Boolean).join(" ")}`];
+  if (Array.isArray(node.children)) {
+    for (const c of node.children) {
+      lines.push(renderCompactDsl(c as Record<string, unknown>, indent + 1));
+    }
+  }
+  return lines.join("\n");
 }
 
 function jsonOut(data: unknown, indent = 2): string {
@@ -66,6 +425,8 @@ export function buildTools(): ToolDef[] {
           projectId: data.data?.projectId,
           fileKey: data.data?.fileKey,
           owner: data.data?.ownerName,
+          cover: data.data?.cover || undefined,
+          coverBgColor: data.data?.coverBgColor || undefined,
           createAt: data.data?.createAt,
           updateAt: data.data?.updateAt,
           docRole: data.data?.docRole,
@@ -150,23 +511,15 @@ export function buildTools(): ToolDef[] {
     {
       name: "get_page_tree",
       description:
-        "获取指定页面的节点树：节点 id、名称、类型、父节点 id、几何/布局属性、父子层级结构（可遍历整棵图层树）。" +
-        "通过浏览器 Cookie 全量下载 /data/{fileKey} 私有二进制，依据节点记录 02=parent 重建层级、" +
-        "依据几何段首个 1c 子块字节判别节点类型（TEXT/FRAME/GROUP/RECTANGLE/ELLIPSE/LINE/PEN/" +
-        "SLICE/INSTANCE/BOOLEAN_OPERATION），并自动适配 MasterGo 先后使用过的两套容器编码：" +
-        "legacy（早期文件）实测 828/829 = 99.9%；modern（较新文件）只解出实测精确的 " +
-        "GROUP/COMPONENT/COMPONENT_SET/INSTANCE，其余容器返回 null 而不猜错。" +
-        "几何属性 geometry 含可靠的 width/height/opacity/cornerRadius（圆角仅 RECTANGLE）" +
-        "与 x/y 坐标（带符号，positionSignResolved 恒为 true）、rotation（角度）/transform（仿射矩阵）、" +
-        "fills/strokes（RGBA 纯色，经 paint 定义表解析）、strokeWeight（描边宽度，实测 63/63 与浏览器一致）、" +
-        "strokeAlign（描边对齐，实测 776/776 与浏览器一致）、constraints（布局约束 horizontal/vertical，" +
-        "实测 546/548 与浏览器一致）、autoLayout（自动布局：flexMode/itemSpacing/padding 四边/" +
-        "mainAxisAlignItems/crossAxisAlignItems/mainAxisSizingMode/crossAxisSizingMode；实测（Ant Design 5.0，" +
-        "73620 条布局真值）flexMode 33302/33339 = 99.89%、主轴对齐 100%、itemSpacing 与 padding ≈98%、" +
-        "主轴 sizingMode 99.37%、交叉轴 sizingMode 96.57%；实例内部节点 autoLayout 为 null，继承母版）。" +
-        "颜色仅保证 SOLID 填料（kind='SOLID'）；IMAGE/GRADIENT/UNKNOWN 物件 color 为 null。" +
-        "参数 file 传文件 ID 或完整 URL；page 可省略（自动采用 URL 中的 page_id / layer_id，" +
-        "或用 list_pages 返回的页面 id）。",
+        "获取指定页面的节点树：节点 id、名称、类型、父节点 id、显隐/蒙版标志、几何/布局属性、文本内容与父子层级结构。" +
+        "通过浏览器 Cookie 全量下载 /data/{fileKey} 私有二进制，自动适配 legacy 与 modern 两套容器编码" +
+        "（legacy 828/828 = 100%，modern 容器与叶子均 ~100%），同文件节点图与定义表经 WeakMap 缓存，同文件多画板查询毫秒级返回。" +
+        "几何属性 geometry 含 width/height/opacity/cornerRadius（支持 RECTANGLE 混合圆角与 FRAME/INSTANCE/COMPONENT/GROUP 容器圆角）、" +
+        "带符号 x/y、rotation/transform、fills（SOLID/GRADIENT 含变体与手柄/IMAGE 含 imageRef）、strokes、effects" +
+        "（DROP_SHADOW/INNER_SHADOW/LAYER_BLUR/BACKGROUND_BLUR 含显隐）、strokeWeight/strokeAlign、constraints、autoLayout" +
+        "（含实例内部节点跨页母版回填）；TEXT 节点附带完整文案、字号/行高/字体/字间距/对齐与富文本多色 runs。" +
+        "参数 file 传文件 ID 或完整 URL；page 可省略（自动采用 URL 中的 page_id / layer_id）；" +
+        "node 可聚焦单个画板/节点，默认自动过滤隐藏图层（include_hidden=false）。",
       params: {
         file: z.string().describe("MasterGo 文件 ID 或完整文件 URL（必填）"),
         page: z
@@ -176,6 +529,10 @@ export function buildTools(): ToolDef[] {
             "目标页面的节点 id（形如 10371:87078）。**可省略**——省略时自动采用 file URL 中的 " +
               "page_id / layer_id；若 URL 也未带，请先用 list_pages 取页面 id"
           ),
+        node: z
+          .string()
+          .optional()
+          .describe("可选：只展开页面下指定的单个画板/节点 id（如 URL 中的 layer_id），大幅减少返回体积"),
         depth: z
           .number()
           .int()
@@ -183,44 +540,155 @@ export function buildTools(): ToolDef[] {
           .max(20)
           .optional()
           .describe("向下展开的层数，默认完整展开到全部子节点"),
+        include_hidden: z
+          .boolean()
+          .optional()
+          .describe("是否包含隐藏图层（isVisible=false），默认 false（自动跳过隐藏图层及其子树）"),
       },
       run: async (client, args) => {
-        const { fileId, layerId } = normalize(String(args.file));
+        const parsed = normalize(String(args.file));
+        const { fileId } = parsed;
         const meta = await client.getFileMeta(fileId);
         const fileKey: string | undefined = meta.data?.fileKey;
         if (!fileKey) throw new MasterGoError("无法获取 fileKey，请检查文件 ID 与访问权限");
-        const pageId = String(args.page || layerId);
+        const pageId = String(args.page || parsed.pageId || parsed.layerId || "");
         if (!pageId) {
           throw new MasterGoError("缺少 page 参数：请用 list_pages 拿到目标页面 id，或从 URL 的 page_id 传入");
         }
         const tree = await client.getPageTree(fileKey, pageId);
 
-        // 按需裁剪为浅层结构，避免一次性输出过大
+        // 按需裁剪为指定节点与浅层结构，并默认过滤隐藏图层
         const metaById = new Map<string, any>(tree.nodes.map((n: any) => [n.id, n]));
+        const startId = args.node ? String(args.node) : pageId;
+        if (!metaById.has(startId)) {
+          throw new MasterGoError(`页面 ${pageId} 下未找到指定节点 ${startId}`);
+        }
+        const includeHidden = args.include_hidden === true;
         const outNodes: Array<Record<string, unknown>> = [];
         const maxDepth = typeof args.depth === "number" ? args.depth : Infinity;
         const walk = (id: string, d: number) => {
           if (d > maxDepth) return;
           const n = metaById.get(id);
-          outNodes.push({
+          if (!n) return;
+          if (!includeHidden && n.isVisible === false) return;
+          const entry: Record<string, unknown> = {
             id,
-            name: n?.name ?? "",
-            type: n?.type ?? null,
-            parent: n?.parent ?? null,
-            geometry: n?.geometry ?? null,
-          });
+            name: n.name ?? "",
+            type: n.type ?? null,
+            parent: n.parent ?? null,
+            isVisible: n.isVisible ?? true,
+            geometry: n.geometry ?? null,
+          };
+          if (n.isMask) entry.isMask = true;
+          if (n.text) entry.text = n.text;
+          outNodes.push(entry);
           for (const c of tree.children[id] ?? []) walk(c.id, d + 1);
         };
-        walk(pageId, 0);
+        walk(startId, 0);
 
         return jsonOut({
           source: "web-data-node-tree",
           fileId,
           fileKey,
           pageId,
+          rootId: startId,
           totalNodes: tree.nodes.length,
+          returnedNodes: outNodes.length,
+          includeHidden,
           maxDepth: maxDepth === Infinity ? "full" : maxDepth,
           nodes: outNodes,
+        });
+      },
+    },
+
+    {
+      name: "inspect_frame",
+      description:
+        "高精度、低 Token 还原单个 MasterGo 画板/组件子树（面向前端 Vue / CSS / uni-app 还原推荐首选）。" +
+        "自动过滤隐藏图层，将 RGBA 转为标准 #RRGGBB/rgba(...)，输出 TEXT 完整文案/字号/行高/字体/对齐/富文本多色 runs、" +
+        "容器与混合 RECTANGLE 圆角、阴影（DROP_SHADOW/INNER_SHADOW）与模糊（LAYER_BLUR/BACKGROUND_BLUR）、" +
+        "渐变（含 CSS angleDeg 与 handles）、图片 IMAGE（含 imageRef 资源路径）、边框与 flex 自动布局嵌套树。" +
+        "支持直接粘贴带 ?page_id=...&layer_id=... 的 MasterGo URL；缺 page_id 时 O(深度) 自动反查所属页面。",
+      params: {
+        file: z.string().describe("MasterGo 文件 ID 或完整文件 URL（支持直接带 page_id 和 layer_id）"),
+        node: z
+          .string()
+          .optional()
+          .describe("目标画板/节点 id；省略时自动采用 URL 中的 layer_id（若无则返回整页）"),
+        page: z
+          .string()
+          .optional()
+          .describe("目标页面 id；省略时自动采用 URL 中的 page_id，或从文件页面列表中自动定位"),
+        depth: z
+          .number()
+          .int()
+          .min(1)
+          .max(20)
+          .optional()
+          .describe("最大展开层级（默认完整展开）"),
+        include_hidden: z
+          .boolean()
+          .optional()
+          .describe("是否保留隐藏图层，默认 false"),
+        collapse_icons: z
+          .boolean()
+          .optional()
+          .describe("是否将 ≤64×64 纯矢量小图标子树折叠为单个 ICON 节点，默认 true（大幅省 Token）"),
+        format: z
+          .enum(["json", "dsl"])
+          .optional()
+          .describe("输出格式：'json'（默认，紧凑单行 JSON）或 'dsl'（超紧凑缩进文本，较 JSON 再省 ~40% Token）"),
+      },
+      run: async (client, args) => {
+        const parsed = normalize(String(args.file));
+        const meta = await client.getFileMeta(parsed.fileId);
+        const fileKey: string | undefined = meta.data?.fileKey;
+        if (!fileKey) throw new MasterGoError("无法获取 fileKey，请检查文件 ID 与访问权限");
+
+        let pageId = String(args.page || parsed.pageId || "");
+        const targetNodeId = String(args.node || parsed.targetLayerId || "");
+        if (!pageId) {
+          if (targetNodeId) {
+            const located = await client.findPageIdForNode(fileKey, targetNodeId);
+            if (located) pageId = located;
+          }
+          if (!pageId) {
+            const pages = await client.getFilePageList(fileKey);
+            if (targetNodeId && pages.some((p) => p.id === targetNodeId)) {
+              pageId = targetNodeId;
+            } else if (pages.length === 1) {
+              pageId = pages[0].id;
+            }
+          }
+          if (!pageId) {
+            throw new MasterGoError("缺少 page 参数：请传 page 或带 page_id 的完整 URL（可用 list_pages 查询）");
+          }
+        }
+
+        const tree = await client.getPageTree(fileKey, pageId);
+        const metaById = new Map<string, any>(tree.nodes.map((n: any) => [n.id, n]));
+        const startId = targetNodeId && metaById.has(targetNodeId) ? targetNodeId : pageId;
+        const maxDepth = typeof args.depth === "number" ? args.depth : Infinity;
+        const includeHidden = args.include_hidden === true;
+        const collapseIcons = args.collapse_icons !== false;
+        const compact = formatNodeCompact(startId, metaById, tree.children, 0, maxDepth, includeHidden, collapseIcons, false);
+        if (!compact) {
+          throw new MasterGoError(`节点 ${startId} 不存在或已被隐藏（可传 include_hidden=true 查看）`);
+        }
+
+        if (args.format === "dsl") {
+          const header = `# ${meta.data?.name ?? parsed.fileId} | file=${parsed.fileId} page=${pageId} root=${startId}`;
+          return `${header}\n${renderCompactDsl(compact, 0)}`;
+        }
+
+        return JSON.stringify({
+          source: "web-data-inspect-frame",
+          fileId: parsed.fileId,
+          fileName: meta.data?.name ?? null,
+          pageId,
+          rootId: startId,
+          includeHidden,
+          tree: compact,
         });
       },
     },

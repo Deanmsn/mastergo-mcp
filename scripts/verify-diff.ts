@@ -26,6 +26,7 @@ function node(id: string, name: string, parent: string | null, type: string | nu
     typeRaw: null,
     anchor: null,
     type,
+    isVisible: true,
     geometry: {
       width: 100,
       height: 50,
@@ -38,6 +39,7 @@ function node(id: string, name: string, parent: string | null, type: string | nu
       transform: { tx: x, ty: y, m00: 1, m01: 0, m10: 0, m11: 1 },
       fills: [],
       strokes: [],
+      effects: [],
       strokeWeight: null,
       strokeAlign: null,
       constraints: null,

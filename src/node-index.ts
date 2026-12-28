@@ -26,9 +26,23 @@ const MODERN_HEAD = Buffer.from([0x09, 0x02, 0x01, 0x04, 0x02, 0x00, 0x03]);
 const MODERN_HEAD_TAIL = Buffer.from([0x01, 0x04, 0x02, 0x00, 0x03]);
 const ID_RE = /^\d+:\d+(?:\/\d+:\d+)*$/;
 
-/** 判 modern 格式：优先按「文件起始处的 09 <X> 01 04 02 00 03」，兜底兼容旧签名。 */
+/** 判 modern 格式：兼容 `09 <varint> 01 04 02 <00|01> 03`，兜底旧签名。 */
 function isModernFormat(buf: Buffer): boolean {
-  if (buf.length > 8 && buf[0] === 0x09 && buf.subarray(2, 7).equals(MODERN_HEAD_TAIL)) return true;
+  if (buf.length > 10 && buf[0] === 0x09) {
+    let p = 1;
+    while (p < 6 && p < buf.length && (buf[p] & 0x80) !== 0) p++;
+    p++;
+    if (
+      p + 4 < buf.length &&
+      buf[p] === 0x01 &&
+      buf[p + 1] === 0x04 &&
+      buf[p + 2] === 0x02 &&
+      (buf[p + 3] === 0x00 || buf[p + 3] === 0x01) &&
+      buf[p + 4] === 0x03
+    ) {
+      return true;
+    }
+  }
   return buf.indexOf(MODERN_HEAD) >= 0;
 }
 

@@ -267,12 +267,22 @@ export class MasterGoClient {
 
   /**
    * 指定页面的节点树（父子层级 + 名称 + id）。
-   * 全量下载 /data/{fileKey} 后，依据节点记录 02=parent 字段重建以 pageId 为根的树。
+   * 全量下载 /data/{fileKey} 后，依据节点记录 02=parent 字段重建以 pageId 为根的树；
+   * 同一 Buffer 的全量节点图与样式定义表经 WeakMap 缓存，同文件多画板查询毫秒级返回。
    */
   async getPageTree(fileKey: string, pageId: string): Promise<any> {
     const { parsePageTree } = await import("./node-tree.js");
     const buf = await this.fetchData(fileKey);
     return parsePageTree(buf, pageId);
+  }
+
+  /**
+   * 给定任意节点 ID，沿缓存的父子/锚点链路 O(深度) 快速反查所属页面 ID（避免遍历所有页面）。
+   */
+  async findPageIdForNode(fileKey: string, nodeId: string): Promise<string | null> {
+    const { findPageIdForNode } = await import("./node-tree.js");
+    const buf = await this.fetchData(fileKey);
+    return findPageIdForNode(buf, nodeId);
   }
 
   /**
@@ -375,14 +385,19 @@ export class MasterGoClient {
   // ---- /mcp/* 网关接口已完全移除（不依赖官方 MCP，走纯网页 API 自研） ----
 }
 
-/** 从 MasterGo URL / 短链解析 fileId、layerId */
+/** 从 MasterGo URL / 协作短链（含 /goto/xxx?file=ID）解析 fileId、pageId、targetLayerId 与兼容字段 layerId */
 export function extractIdsFromUrl(
   url: string
-): { fileId: string; layerId?: string } {
+): { fileId: string; pageId?: string; targetLayerId?: string; layerId?: string } {
   const u = new URL(url);
   const segments = u.pathname.split("/");
-  const fileId = segments.find((s) => /^\d+$/.test(s));
-  const layerId = u.searchParams.get("layer_id") || u.searchParams.get("page_id") || undefined;
+  const queryFile = u.searchParams.get("file");
+  const fileId =
+    segments.find((s) => /^\d+$/.test(s)) ||
+    (queryFile && /^\d+$/.test(queryFile) ? queryFile : undefined);
+  const pageId = u.searchParams.get("page_id") || undefined;
+  const targetLayerId = u.searchParams.get("layer_id") || undefined;
+  const layerId = targetLayerId || pageId || undefined;
   if (!fileId) throw new MasterGoError(`无法从 URL 解析 fileId：${url}`);
-  return { fileId, layerId };
+  return { fileId, pageId, targetLayerId, layerId };
 }

@@ -8,8 +8,8 @@
 
 - **单 Cookie 认证**：浏览器 Cookie（`gfsessionid=...`）即可访问文件元信息 / 页面列表 / 全量节点索引，无需个人访问令牌、无需付费席位
 - **单文件产物**：esbuild 打成自包含 `dist/index.cjs`（含 shebang，`bin` 名为 `mastergo-mcp`），运行时无需 node_modules / tsx
-- **私有二进制逆向**：解析 `/data/{fileKey}` 的 MasterGo 私有二进制格式，提取文件内全部页面列表（双 marker 逆向）与全量节点索引（页面/节点位标记区分 + 去重）
-- **5 分钟 LRU 缓存 + in-flight 去重**：相同请求并发复用，避免重复网络开销
+- **私有二进制逆向**：解析 `/data/{fileKey}` 的 MasterGo 私有二进制格式，提取页面/节点索引、完整图层树、几何/自动布局/圆角/阴影模糊/渐变/图片/富文本多色与样式变量
+- **5 分钟 LRU 缓存 + 文件级解析表缓存（`WeakMap<Buffer>`）**：同文件多画板查询跳过全量重扫，100MB 级文件二次查画板压至毫秒级（~3–10ms）
 - **URL 智能解析**：直接粘贴设计稿 URL（含 `?page_id=` / `?layer_id=`）即可使用
 - **`.env` 配置**：开发/测试期可放在根目录 `.env`，正式生产改用环境变量，优先级一致
 
@@ -77,7 +77,8 @@ node dist/index.cjs --cookie "gfsessionid=..." --url https://mastergo.com
 | `get_file_meta` | 文件元信息：名称、团队、项目、fileKey、权限、负责人 | `/api/v1/documents/{id}` |
 | `list_pages` | 文件内全部页面列表（页面 ID + 页面名） | `/data/{fileKey}` 二进制索引 |
 | `get_file_nodes` | 全量节点索引：全部页面 + 所有名节点的 id/名称（支持按名搜索、限量） | `/data/{fileKey}` 二进制索引（全量下载） |
-| `get_page_tree` | 指定页面节点树：id、名称、类型、父节点 id、父子层级（支持限深展开）。`page` 可省略，自动取 URL 的 `page_id` | `/data/{fileKey}` 二进制节点树解码 |
+| `get_page_tree` | 指定页面节点树：id、名称、类型、父子层级、显隐/蒙版、几何/布局/圆角/填充（纯色/渐变/图片）/描边/阴影模糊与 TEXT 排版（支持 `node` 聚焦、`depth` 限深、默认过滤隐藏层） | `/data/{fileKey}` 二进制节点树解码 |
+| `inspect_frame` | **前端还原首选**：高精度、超低 Token 的单个画板/组件 CSS 嵌套树（紧凑 JSON 默认省 62%，`format="dsl"` 省 78%；CSS 简写边框/阴影/渐变、`fontWeight` 派生、`collapse_icons` 纯矢量小图标折叠、富文本多色 `runs`、图片 `imageRef`；支持 `/goto/xxx?file=...` 短链与缺 `page_id` O(深度) 自动反查） | `/data/{fileKey}` 二进制节点树解码 |
 | `list_styles` | 文件内颜色样式（PAINT）：id、名称、collection、ukey、**来源文件 `sourceFileId`/`isExternal`**、RGBA（渐变含 **type/stops/手柄**） | `/data/{fileKey}` 二进制样式索引表 + paint 定义表 + 渐变 paint 图元 |
 | `list_text_styles` | 文件内文字样式（TEXT）：id、名称、字体名、字号、行高、字体 hash | `/data/{fileKey}` 二进制样式索引表（`05 03` 子块） |
 | `list_effect_styles` | 文件内效果样式（EFFECT）：id、名称、颜色（含 alpha）、模糊半径、X/Y 偏移、类型、spread | `/data/{fileKey}` 二进制样式索引表 + 效果定义表 |
@@ -166,7 +167,7 @@ legacy 与 modern 是**两套 ukey 编码 + 两类样式序号短码**，只测�
 - **GitHub Actions**（`.github/workflows/ci.yml`）：push/PR 触发，依次跑 `npm ci` → `tsc` → `test:diff` → `test:regress` → `test:styles` → `build:bundle` → `test:e2e`。
   两个需要 `/data` 的步骤共用 `actions/cache`（key `mg-bin-v2`，缓存 `~/.cache/mg`）复用二进制快照，**cache 步骤必须排在消费者之前**（此前排在 `test:regress` 之后，等于从未命中过 —— 已修）。
 - **`npm run test:diff`**（`scripts/verify-diff.ts`）：diff 纯函数自检，纯内存、不依赖网络/二进制。
-- **`npm run test:e2e`**（`scripts/e2e-mcp.ts`）：以真实 MCP 客户端身份 spawn `dist/index.cjs`，走 JSON-RPC stdio 全链路——initialize → `tools/list`（断言 11 个工具齐全）→ 依次调用 `get_file_meta` / `list_pages` / `get_page_tree` / `diff_files` / `get_file_nodes` / `list_styles` / `list_token_styles`，基于 **Ant Design 5 官方公开文件**（antd5，modern 格式 74 页，无需 Cookie），首次全量下载 ~106MB、进程内缓存复用。本地实测全链路 PASS（list_pages 74 页、get_file_nodes 144055 节点）。
+- **`npm run test:e2e`**（`scripts/e2e-mcp.ts`）：以真实 MCP 客户端身份 spawn `dist/index.cjs`，走 JSON-RPC stdio 全链路——initialize → `tools/list`（断言 12 个工具齐全）→ 依次调用 `get_file_meta` / `list_pages` / `get_page_tree` / `inspect_frame`（含缺 `page` 自动反查） / `diff_files` / `get_file_nodes` / `list_styles` / `list_token_styles`，基于 **Ant Design 5 官方公开文件**（antd5，modern 格式 74 页，无需 Cookie），首次全量下载 ~106MB、进程内缓存复用。
   > ⚠️ 脚本启动前会校验 `dist/index.cjs` 是否比 `src/*.ts` 旧（dist/ 已 gitignore）：本地忘记 `build:bundle` 会拿旧产物跑出**看起来像解码坏了**的假失败，现在直接提示重建。
 
 ## 权限说明（重要）
@@ -186,11 +187,18 @@ src/
   index.ts        # MCP Server 入口（Stdio 传输）
   config.ts       # 配置加载（命令行参数 + 环境变量 + .env）
   mastergo.ts     # HTTP 客户端：网页 API + 缓存
-  page-index.ts   # 私有二进制页面索引解析（双 marker 逆向）
+  page-index.ts   # 私有二进制页面索引解析（双 marker 逆向，兼容短页面 ID）
   node-index.ts   # 私有二进制全量节点索引解析（页面/节点位标记区分 + 去重）
-  node-tree.ts    # 私有二进制节点树解码（01/02/03/04 记录 + 1c 子块类型判别）
+  node-tree.ts    # 向后兼容统一导出层（重导出 src/binary/* 全部类型与解析入口）
+  binary/
+    types.ts      # 节点/几何/文本/样式/变量/组件公共类型定义
+    codec.ts      # 底层读码原语（readCstr / 紧凑浮点 / 严格 ID_RE / 效果类型枚举）
+    tables.ts     # 文件级定义表（paint/IMAGE/渐变/效果/全量文字样式/样式索引）+ WeakMap<Buffer> 缓存
+    geometry.ts   # 节点级标志/几何/混合圆角/容器圆角/autoLayout/TEXT 与多色 runs 解码
+    tree.ts       # 节点图缓存（WeakMap<Buffer>）、legacy/modern 类型解码、按需子树构建与 O(深度) 页面反查
+    styles.ts     # 颜色/文字/效果/变量/样式族（含 GRID/STROKE_WIDTH）视图
   diff.ts         # 节点树差异对比（纯函数：id/path 匹配 + 字段级 diff，供 diff_files 使用）
-  tools.ts        # MCP 工具定义与参数
+  tools.ts        # MCP 12 个工具定义与 inspect_frame CSS 紧凑格式化
 scripts/
   build.mjs       # esbuild 打包：src/index.ts → dist/index.cjs（单文件自包含，`prepare` 钩子调用）
   regress.ts / verify-styles-truth.ts / verify-diff.ts / e2e-mcp.ts  # 各级守卫，见「回归测试」
@@ -274,6 +282,13 @@ dist/
 - [ ] **图片/切图导出**：节点导出为 PNG/SVG/PDF，可交付到本地目录。**⚠️ 暂不考虑**（`window.mg` 未见导出函数，功能缺口虽大但逆向难度高）——待开发者后期指明要求再做，见 NEXT.md。
 - [x] **设计稿差异对比**：`diff_files` 已交付（2026-09-21）。基于 `get_page_tree` 输出做两份快照的节点 diff（纯内存，不依赖真值）。匹配策略 `match_by`：`id`（默认，同文件不同版本，id 稳定）或 `path`（跨文件，按「根→节点的名称路径」匹配，重名兄弟按出现次序加 `#n` 消歧；节点改名表现为 removed+added）。输出 added/removed/changed 三类变更，changed 带字段级明细（如 `geometry.x`、`name`、`type`，数字按 1e-6 容差）；`ignore` 可跳过 `name`/`type`/`geometry` 或 geometry 子字段；`max_changes` 控制返回条数。`npm run test:diff` 为纯内存自检（不依赖网络/二进制）。
 - [x] **Cookie 过期检测 / 错误归一化**：`MasterGoError` + `toMasterGoError` 覆盖全部请求路径（含 `/data` 的 `arraybuffer` 错误体解码）。实测 `403 AccessDenied`（Cookie 失效 / 无权限）、`403 NotAllowAnonymousAccess`（文件未公开）、`NoDocumentPermission`、`NotFoundDocument`、`10003` 均给出可操作的中文提示；此前 `/data` 绕过归一化，失效时抛出**空消息**的原始 axios 错误，现已修复。
+- [x] **前端高保真还原能力（`inspect_frame` 与节点级属性补齐）**：
+  - **显隐与蒙版**：几何段首部 `07 00` → `isVisible=false`、`09 01` → `isMask=true`（`train_ticket_truth.json` 校验 `isMask` **9/9，0 误报**）；`get_page_tree` / `inspect_frame` 默认跳过隐藏图层。
+  - **节点级效果（阴影与模糊）**：修正 `17 <refId>` 归入 `effects`（不再误归 `strokes`），效果类型由 `05 <n>` 精确判别（缺省/0=`INNER_SHADOW`、1=`DROP_SHADOW`、2=`LAYER_BLUR`、3=`BACKGROUND_BLUR`），`train_ticket_truth.json` 校验 **68/68（0 误报 / 0 漏报，类型 68/68 全对）**；现代 antd5 90/90 全对。
+  - **圆角全覆盖**：容器（FRAME/INSTANCE/COMPONENT/GROUP）`1c 07` 内 `04 04` 圆角 **291/291（100%）**；`RECTANGLE` `1c 03 01 04` 补齐 0 值单字节 `00` 混合圆角（如 `[0,2,0,0]`）。
+  - **TEXT 完整文案与富文本多色 `runs`**：解码 `1c 08` 内文本段与 `09 <count>` 字符范围颜色表，支持段级字号/字体/行高/字间距/独立颜色；修复 `0e ≈ 1.0` auto 哨兵误作 1px 行高的 bug。
+  - **填料全覆盖**：`buildPaintTable` 扩展至 `03 [a-c]*` 短码并新增 `04 00 05 05` **图片填料 `IMAGE`（带 `imageRef` 资源路径）**；渐变解码兼容 `0a [01 <1B>] [03 <h0>] [04 <h1>] 05 02` 与省略 `05/08` 变体，`inspect_frame` 自动计算 CSS `angleDeg` 与手柄坐标。
+  - **文件级缓存与模块拆分**：`src/node-tree.ts` 拆分为 `src/binary/*`，全量节点图与定义表经 `WeakMap<Buffer>` 复用、`parsePageTree` 仅解码目标页可达子树，`inspect_frame` 缺 `page_id` 时 O(深度) 反查所属页面（100MB 级文件同文件二次查画板由 ~5.6s 降至 ~3.6ms）。
 - [x] **打包发布**：`npm pack` / 单文件二进制（esbuild），免 npx tsx 依赖（已完成 2026-09-20：`package.json` 补 `bin`/`files`，`npm run build:bundle` 出 `dist/index.cjs`）
 
 ## 未解析内容 · 接手指南

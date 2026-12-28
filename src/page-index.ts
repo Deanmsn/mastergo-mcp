@@ -43,18 +43,38 @@ function readCString(buf: Buffer, p: number): { value: string; next: number } | 
  * 因此不能顺序紧邻解析，改为扫描式提取：在缓冲区中搜索 01 起始的合法页面块，
  * 直到凑齐 pageCount 个。任一步骤不合法则返回 null（由调用方回退 legacy 扫描）。
  */
-function parseModernHeadIndex(buf: Buffer): Array<{ id: string; name: string }> | null {
-  // 主判据：文件起始处的 `09 <X> 01 04 02 00 03 <count>`（X 可变，见 MODERN_HEAD_TAIL 注释）
-  let p: number;
-  if (buf.length > 8 && buf[0] === 0x09 && buf.subarray(2, 7).equals(MODERN_HEAD_TAIL)) {
-    p = 7; // count 位于偏移 7
-  } else {
-    // 兜底：兼容历史上 X=02 的旧签名（全文搜索，行为与早期实现一致）
-    const idx = buf.indexOf(MODERN_HEAD);
-    if (idx === -1) return null;
-    p = idx + MODERN_HEAD.length;
+/**
+ * 匹配 modern 文件头部签名，返回 `<pageCount>` 字节的偏移位置；未命中返回 -1。
+ *
+ * 完整头部形如 `09 <varint 1..5B> 01 04 02 <00|01> 03 <pageCount>`：
+ *   - `09` 后为 protobuf varint（高 bit 0x80 为续字节标志，实测既有单字节 `02`/`04`/`16`，
+ *     也有多字节 `e2 c1 02`）；
+ *   - `01 04 02` 后标志位可为 `00` 或 `01`；
+ *   - 兜底兼容旧签名全文匹配 `MODERN_HEAD`。
+ */
+function findModernPageCountPos(buf: Buffer): number {
+  if (buf.length > 10 && buf[0] === 0x09) {
+    let p = 1;
+    while (p < 6 && p < buf.length && (buf[p] & 0x80) !== 0) p++;
+    p++; // 跳过 varint 末字节
+    if (
+      p + 5 < buf.length &&
+      buf[p] === 0x01 &&
+      buf[p + 1] === 0x04 &&
+      buf[p + 2] === 0x02 &&
+      (buf[p + 3] === 0x00 || buf[p + 3] === 0x01) &&
+      buf[p + 4] === 0x03
+    ) {
+      return p + 5;
+    }
   }
-  if (p >= buf.length) return null;
+  const idx = buf.indexOf(MODERN_HEAD);
+  return idx === -1 ? -1 : idx + MODERN_HEAD.length;
+}
+
+function parseModernHeadIndex(buf: Buffer): Array<{ id: string; name: string }> | null {
+  let p = findModernPageCountPos(buf);
+  if (p < 0 || p >= buf.length) return null;
   const count = buf[p];
   if (count === 0 || count > 300) return null; // 异常 count 直接放弃
   p++;
@@ -65,7 +85,7 @@ function parseModernHeadIndex(buf: Buffer): Array<{ id: string; name: string }> 
     const m = buf.indexOf(0x01, p);
     if (m === -1) break;
     const idField = readCString(buf, m + 1);
-    if (!idField || !/^\d+:\d+$/.test(idField.value)) {
+    if (!idField || !/^(\d+:\d+|[A-Za-z0-9]+)$/.test(idField.value)) {
       p = m + 1;
       continue;
     }

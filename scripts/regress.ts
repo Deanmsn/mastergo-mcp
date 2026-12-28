@@ -20,7 +20,12 @@ import { readFileSync, existsSync, writeFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import path from "node:path";
 import axios from "axios";
-import { parsePageTree, listLocalPaintStyles, listLocalTextStyles } from "../src/node-tree.ts";
+import {
+  findPageIdForNode,
+  parsePageTree,
+  listLocalPaintStyles,
+  listLocalTextStyles,
+} from "../src/node-tree.ts";
 
 // ---- 文件常量（火车票，公开）----
 const FILE_KEY = "890c5c78-a533-4751-91ef-06e3fbb70d5e";
@@ -126,7 +131,8 @@ async function main() {
 
   const stylesOk = checkStyles(buf);
   const gradOk = checkNodeGradFills(buf);
-  if (!ok || !stylesOk || !gradOk) process.exit(1);
+  const fidelityOk = checkFidelityGuards(buf);
+  if (!ok || !stylesOk || !gradOk || !fidelityOk) process.exit(1);
 }
 
 /**
@@ -147,15 +153,14 @@ const EXPECTED_STYLES: Array<{ id: string; name: string; kind: string; hex?: str
   { id: "5481:060533", name: "1", kind: "SOLID", hex: "f1f4fb" },
   { id: "5481:060542", name: "2", kind: "SOLID", hex: "f2faf9" },
 ];
-/** 含库引用的总条数基线（改判据时必须一起看，防止「放宽变成乱放宽」） */
-const EXPECTED_PAINT_TOTAL = 90;
+/** 含库引用的总条数下限基线（外部订阅库会随时间增减，故仅设下限；本地自建仍严格精确断言） */
+const MIN_PAINT_TOTAL = 90;
 /**
- * 文字样式 4 → 10（2026-09-22）：索引锚点不再强求 `03 61`（`a` 前缀），
- * TEXT 改由「子块完整解析到 ukey」佐证后，火车票多回 6 条库引用文字样式；
- * 其中 3 条来自源库 81474543853270（Regular/Title2 等），另 3 条是原先子块解析
- * 因「0 值单字节」编码而中断的记录。下面对全部条目加字段完整性断言，防止放宽变注水。
+ * 文字样式总数下限（2026-09-22 基线为 10，实时下载样本随外部订阅库增长可 >=10）。
+ * 本文件自建仍严格断言为 0；外部库记录要求 name/fontSize/fontPostScriptName 齐全，
+ * 其中至少 10 条带显式像素行高（部分外部库样式二进制省略 `05` 行高字段，属于 auto/null）。
  */
-const EXPECTED_TEXT_TOTAL = 10;
+const MIN_TEXT_TOTAL = 10;
 
 function checkStyles(buf: Buffer): boolean {
   const fileId = "115278536821990";
@@ -167,18 +172,18 @@ function checkStyles(buf: Buffer): boolean {
   console.log(`[regress] 样式解码回归（legacy 编码）`);
   console.log(
     `  paint 样式 = ${styles.length} 本地 + ${allPaint.length - styles.length} 库引用` +
-      `（基线 ${EXPECTED_STYLES.length} 本地 / ${EXPECTED_PAINT_TOTAL} 总）`
+      `（基线 ${EXPECTED_STYLES.length} 本地 / ≥${MIN_PAINT_TOTAL} 总）`
   );
   console.log(
     `  文字样式   = ${texts.length} 本地 + ${allText.length - texts.length} 库引用` +
-      `（基线 0 本地 / ${EXPECTED_TEXT_TOTAL} 总）`
+      `（基线 0 本地 / ≥${MIN_TEXT_TOTAL} 总）`
   );
 
   let ok =
     styles.length === EXPECTED_STYLES.length &&
     texts.length === 0 &&
-    allPaint.length === EXPECTED_PAINT_TOTAL &&
-    allText.length === EXPECTED_TEXT_TOTAL;
+    allPaint.length >= MIN_PAINT_TOTAL &&
+    allText.length >= MIN_TEXT_TOTAL;
 
   // 来源标注必须自洽：sourceFileId 取自 ukey 前缀，isExternal 由它与 fileId 比较得出
   for (const s of [...allPaint, ...allText]) {
@@ -192,12 +197,20 @@ function checkStyles(buf: Buffer): boolean {
     }
   }
 
-  // 文字样式条目必须字段齐全（锚点放宽后的注水防线：解不全的记录不该进入结果）
+  // 文字样式条目必须核心字段齐全（锚点放宽后的注水防线）；二进制省略 05（auto 行高）时允许 lineHeight=null
+  let textWithLh = 0;
   for (const t of allText) {
-    if (!t.name || t.fontSize === null || t.lineHeight === null || !t.fontPostScriptName) {
-      console.log(`  ❌ 文字样式 ${t.id} ${t.name} 字段不全: fs=${t.fontSize} lh=${t.lineHeight?.value} ps=${t.fontPostScriptName}`);
+    if (t.lineHeight !== null) textWithLh++;
+    if (!t.name || t.fontSize === null || !t.fontPostScriptName) {
+      console.log(
+        `  ❌ 文字样式 ${t.id} ${t.name} 字段不全: fs=${t.fontSize} lh=${t.lineHeight ? t.lineHeight.value : null} ps=${t.fontPostScriptName}`
+      );
       ok = false;
     }
+  }
+  if (textWithLh < MIN_TEXT_TOTAL) {
+    console.log(`  ❌ 带显式行高的文字样式不足：${textWithLh} < ${MIN_TEXT_TOTAL}`);
+    ok = false;
   }
 
   for (const want of EXPECTED_STYLES) {
@@ -262,10 +275,10 @@ function checkNodeGradFills(buf: Buffer): boolean {
   }
 
   console.log(`[regress] 节点渐变 fill 解码回归`);
-  console.log(`  gradient fill 项 = ${gradNodes}（基线 ≥ 20）`);
+  console.log(`  gradient fill 项 = ${gradNodes}（基线 ≥ 150）`);
   console.log(`  UNKNOWN fill 项  = ${unknownFills}`);
 
-  if (gradNodes < 20) {
+  if (gradNodes < 150) {
     console.log(`  ❌ gradient fill 项过少（${gradNodes}）`);
     ok = false;
   }
@@ -276,6 +289,80 @@ function checkNodeGradFills(buf: Buffer): boolean {
     console.log(`  ❌ 抽查节点 3914:24830 渐变 fill 结构异常: ${JSON.stringify(gp?.type)}`);
     ok = false;
   }
+
+  console.log(ok ? "  ✅ PASS" : "  ❌ FAIL");
+  return ok;
+}
+
+/**
+ * 新增 UI 还原字段与快速反查守卫（isMask / effects / 容器与混合圆角 / IMAGE / 文本行高与多色 runs / findPageIdForNode）。
+ */
+function checkFidelityGuards(buf: Buffer): boolean {
+  let ok = true;
+  const bad = (msg: string) => {
+    console.log(`  ❌ ${msg}`);
+    ok = false;
+  };
+
+  console.log(`[regress] UI 还原精度与缓存反查回归`);
+
+  // 1. 对照 train_ticket_truth.json 守 isMask（9/9）、effects（68/68 含类型）、混合圆角与容器圆角
+  const fp = path.join(__dirname, "..", "test", "fixtures", "train_ticket_truth.json");
+  const raw = JSON.parse(readFileSync(fp, "utf8")) as { nodes: Array<Record<string, any>> };
+  const pageRoots = raw.nodes.filter((n) => n.type === "PAGE").map((n) => n.id as string);
+  const parsedById = new Map<string, any>();
+  for (const pid of pageRoots) {
+    for (const n of parsePageTree(buf, pid).nodes) parsedById.set(n.id, n);
+  }
+
+  let maskTP = 0, maskFP = 0, maskFN = 0;
+  let effTP = 0, effFP = 0, effFN = 0, effTypeHit = 0;
+  for (const tn of raw.nodes) {
+    const pn = parsedById.get(tn.id);
+    if (!pn || tn.type === "PAGE") continue;
+    const wantMask = tn.isMask === true;
+    const gotMask = pn.isMask === true;
+    if (wantMask && gotMask) maskTP++;
+    else if (!wantMask && gotMask) maskFP++;
+    else if (wantMask && !gotMask) maskFN++;
+
+    const wantEff = Array.isArray(tn.effects) && tn.effects.length > 0;
+    const gotEff = (pn.geometry?.effects ?? []).length > 0;
+    if (wantEff && gotEff) {
+      effTP++;
+      if (pn.geometry.effects[0].type === tn.effects[0].type) effTypeHit++;
+    } else if (!wantEff && gotEff) effFP++;
+    else if (wantEff && !gotEff) effFN++;
+  }
+  console.log(`  isMask  = TP:${maskTP} FP:${maskFP} FN:${maskFN}（基线 9/0/0）`);
+  console.log(`  effects = TP:${effTP} FP:${effFP} FN:${effFN} 类型命中:${effTypeHit}/${effTP}（基线 68/0/0）`);
+  if (maskTP !== 9 || maskFP !== 0 || maskFN !== 0) bad(`isMask 退化: TP=${maskTP} FP=${maskFP} FN=${maskFN}`);
+  if (effTP !== 68 || effFP !== 0 || effFN !== 0 || effTypeHit !== 68) {
+    bad(`effects 退化: TP=${effTP} FP=${effFP} FN=${effFN} typeHit=${effTypeHit}`);
+  }
+
+  // 2. 容器混合圆角与 RECTANGLE 混合圆角抽查
+  const r1 = parsedById.get("10371:87814")?.geometry?.cornerRadius;
+  const r2 = parsedById.get("10371:87815")?.geometry?.cornerRadius;
+  const c1 = parsedById.get("10371:95196")?.geometry?.cornerRadius;
+  if (JSON.stringify(r1) !== JSON.stringify([0, 2, 0, 0])) bad(`RECTANGLE 10371:87814 混合圆角异常: ${JSON.stringify(r1)}`);
+  if (JSON.stringify(r2) !== JSON.stringify([0, 0, 2, 0])) bad(`RECTANGLE 10371:87815 混合圆角异常: ${JSON.stringify(r2)}`);
+  if (JSON.stringify(c1) !== JSON.stringify([45, 10, 0, 45])) bad(`FRAME 10371:95196 容器圆角异常: ${JSON.stringify(c1)}`);
+
+  // 3. TEXT 完整文案与 0e!=px 防回归 + IMAGE 填料 + findPageIdForNode
+  const t1984 = parsePageTree(buf, "1984:13313");
+  const txt = t1984.nodes.find((n) => n.id === "1984:14146");
+  if (!txt?.text || txt.text.characters !== "9:41" || txt.text.fontSize !== 28 || txt.text.lineHeight !== null) {
+    bad(`TEXT 1984:14146 解析异常（防 0e 误作 1px 行高）: ${JSON.stringify(txt?.text)}`);
+  }
+  const imgFills = t1984.nodes.flatMap((n) => n.geometry.fills).filter((f) => f.kind === "IMAGE");
+  const imgWithRef = imgFills.filter((f) => typeof f.imageRef === "string" && f.imageRef.length >= 8);
+  console.log(`  IMAGE 填料 = ${imgFills.length}（含 imageRef: ${imgWithRef.length}，基线 ≥ 50）`);
+  if (imgFills.length < 50 || imgWithRef.length !== imgFills.length) {
+    bad(`IMAGE 填料解码异常: total=${imgFills.length}, withRef=${imgWithRef.length}`);
+  }
+  const located = findPageIdForNode(buf, "3914:24830");
+  if (located !== "1984:13313") bad(`findPageIdForNode(3914:24830) got=${located} want=1984:13313`);
 
   console.log(ok ? "  ✅ PASS" : "  ❌ FAIL");
   return ok;
