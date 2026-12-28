@@ -91,10 +91,22 @@ node dist/index.cjs --cookie "gfsessionid=..." --url https://mastergo.com
 
 ### 推荐工作流
 
-1. `get_file_meta` 获取文件基本信息，拿到 `fileKey`；
-2. `list_pages` 拿到页面列表，确定目标页面（如 `10371:87078`）；
-3. `get_page_tree` 传入目标页面，得到整棵图层树（含节点类型、父子层级）；
-4. `get_file_nodes` 可按名搜索全文件节点，快速定位具体图层。
+1. **已有带 `layer_id` 的设计稿链接**（支持 `/file/{id}?...` 与 `/goto/{code}?file={id}&...`）：直接调 `inspect_frame(file=URL, format="dsl")`，缺 `page_id` 会自动 O(深度) 反查所属页面；
+2. **仅有文件/页面链接**：先 `list_pages`（多页时）→ `list_frames` 轻量列出页面顶层画板目录，选定目标画板 `id` 后调 `inspect_frame(format="dsl")`；
+3. **下载切图资产**：将 `inspect_frame` 返回的 `image(https://image-resource.mastergo.com/..., cover|contain|repeat)` 通过 `download_image` 直接保存到前端静态资源目录；
+4. **按需补充**：需要样式变量/设计规范用 `list_styles` / `list_token_styles` / `list_variables`，需要版本对比用 `diff_files`，仅在排查底层矩阵/约束时再对单节点调 `get_page_tree`。
+
+### 配套 Agent Skill
+
+仓库自带精简版还原工作流 Skill：[skills/mastergo-ui-restore/SKILL.md](skills/mastergo-ui-restore/SKILL.md)，约束 AI 优先走 `list_frames` → `inspect_frame(format="dsl")` → `download_image` 低 Token 链路，并固化 DSL 到 CSS / Vue / uni-app 的映射规则。
+
+可在各 Agent 的 skills 目录中直接链接或复制该目录（以 Windows PowerShell 创建目录联接为例）：
+
+```powershell
+# Antigravity / Claude Code / Codex 按需任选
+New-Item -ItemType Junction -Path "$HOME\.gemini\config\skills\mastergo-ui-restore" -Target "C:\MCP\mastergo-mcp\skills\mastergo-ui-restore"
+New-Item -ItemType Junction -Path "$HOME\.claude\skills\mastergo-ui-restore" -Target "C:\MCP\mastergo-mcp\skills\mastergo-ui-restore"
+```
 
 > `get_file_nodes` / `get_page_tree` 会全量下载 `/data/{fileKey}`（实测单个文件约数十 MB），因此首次调用较慢，之后 5 分钟内命中缓存。`get_page_tree` 通过逆向节点记录（`01=id / 02=parent / 03=类型码 / 04=name`）重建层级，并通过几何段首个 `1c` 子块字节判别类型（TEXT/FRAME/GROUP/RECTANGLE/ELLIPSE/LINE/PEN/SLICE/INSTANCE/BOOLEAN_OPERATION）。
 >
@@ -200,7 +212,7 @@ src/
     tree.ts       # 节点图缓存（WeakMap<Buffer>）、legacy/modern 类型解码、按需子树构建与 O(深度) 页面反查
     styles.ts     # 颜色/文字/效果/变量/样式族（含 GRID/STROKE_WIDTH）视图
   diff.ts         # 节点树差异对比（纯函数：id/path 匹配 + 字段级 diff，供 diff_files 使用）
-  tools.ts        # MCP 12 个工具定义与 inspect_frame CSS 紧凑格式化
+  tools.ts        # MCP 14 个工具定义与 inspect_frame CSS/DSL 紧凑格式化
 scripts/
   build.mjs       # esbuild 打包：src/index.ts → dist/index.cjs（单文件自包含，`prepare` 钩子调用）
   regress.ts / verify-styles-truth.ts / verify-diff.ts / e2e-mcp.ts  # 各级守卫，见「回归测试」
