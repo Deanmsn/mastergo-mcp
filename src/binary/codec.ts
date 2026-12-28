@@ -71,6 +71,20 @@ export function readCstr(buf: Buffer, p: number): { s: string; next: number } | 
   return { s: buf.subarray(p, e).toString("utf8"), next: e + 1 };
 }
 
+/** 读取 LEB128 无符号变长整数（protobuf varint，上限 32 位正整数） */
+export function readVarint(buf: Buffer, pos: number, end = buf.length): { val: number; next: number } | null {
+  let val = 0;
+  let shift = 0;
+  let p = pos;
+  while (p < end && shift < 35) {
+    const b = buf[p++];
+    val += (b & 0x7f) * Math.pow(2, shift);
+    if ((b & 0x80) === 0) return { val, next: p };
+    shift += 7;
+  }
+  return null;
+}
+
 /** 同 readCstr，但串超过 max 字节视为不匹配（用于短码字段，避免在二进制里长扫）。 */
 export function readCstrShort(buf: Buffer, p: number, max: number): { s: string; next: number } | null {
   if (p < 0 || p >= buf.length) return null;

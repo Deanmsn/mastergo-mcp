@@ -9,18 +9,20 @@ Use this workflow whenever reading MasterGo design files or turning them into fr
 
 ## 1. Tool Selection (Token-First SOP)
 
-Never start with `get_page_tree` or `get_file_nodes` on a whole page — they return verbose JSON and burn context. Follow this order:
+**Hard rule — NEVER call `get_page_tree` or `get_file_nodes` on a whole frame or page** (they emit 80–150KB verbose JSON and trigger context compaction). Follow this order:
 
 1. **Direct link with `layer_id`** (`/file/{id}?page_id=...&layer_id=...` or `/goto/{code}?file={id}&page_id=...&layer_id=...`):
    - Call `inspect_frame` directly with `file: "<full URL>"`, `format: "dsl"`, `collapse_icons: true`.
    - If `page_id` is omitted, `inspect_frame` locates the owning page automatically.
-2. **File/page link without `layer_id`**:
+2. **File/page link without `layer_id` or multi-state screens**:
    - If multi-page and `page_id` is unknown, call `list_pages` first.
-   - Call `list_frames` (optionally with `search`) to list top-level artboards (`id/name/w/h/x/y`), then call `inspect_frame(format="dsl")` on the target frame `id`.
+   - Call `list_frames` (optionally with `search`) to list top-level artboards (`id/name/w/h/x/y`).
+   - When multiple frames share the same name (drafts vs clean state variants), inspect sizes/positions first and read only the clean final state frames with `inspect_frame(format="dsl")` — do not re-fetch the same frames with `collapse_icons: false` or `get_page_tree`.
 3. **Large or deep frames**:
    - Call `inspect_frame` with `depth: 3` first to map sections, then inspect subtrees one by one with `node: "<subId>"`.
+   - Non-flex children in `inspect_frame` are already sorted top-to-bottom in visual reading order `(y, x)`, and `@(x,y)` is always relative to the direct parent container — no need to dump raw JSON or write sorting scripts.
 4. **Specialized lookups (only when needed)**:
-   - Exact layout sizing (`mainSize`/`crossSize`) or raw `transform`/`constraints`: call `inspect_frame(format="json")` or `get_page_tree(node="<id>")` on that single node.
+   - Exact layout sizing (`mainSize`/`crossSize`) or raw `transform`/`constraints` for **one specific leaf/small container**: call `inspect_frame(node="<id>", format="json")` (only use `get_page_tree(node="<id>", depth=1)` if raw matrix/constraints are truly required).
    - Design tokens / theme variables: `list_styles`, `list_text_styles`, `list_effect_styles`, `list_token_styles`, `list_variables`.
    - Design version comparison: `diff_files` (`match_by: "id"` for same file, `"path"` across files).
    - Conditional/hidden UI states (popups, selected tabs, empty states): re-query that container with `include_hidden: true`.
@@ -41,7 +43,7 @@ Read existing styles in the target project before choosing units (`px` / `rpx` /
 | DSL Token | CSS / Platform Mapping |
 | --- | --- |
 | `flex(row\|column, gap:G, p:T/R/B/L, jc:..., ai:...)` | `display: flex; flex-direction; gap; padding`; `SPACING_BETWEEN` → `space-between`, `FLEX_START`/`FLEX_END`/`CENTER` → `flex-start`/`flex-end`/`center` |
-| `@(x,y)` (present only inside non-flex parents) | `position: absolute; left: x; top: y` inside a `position: relative` parent |
+| `@(x,y)` (relative to direct parent; omitted in flex parents; non-flex siblings are pre-sorted by `y, x`) | `position: absolute; left: x; top: y` inside a `position: relative` parent |
 | `clip` / `mask` | `overflow: hidden` (combine with `border-radius` for rounded masks) |
 | `r:N` or `r:TL/TR/BR/BL` | `border-radius` |
 | `bd:side:Wpx solid C` / `bd:[T,R,B,L]px solid C` | Single-side `border-top/right/bottom/left` or `border-width: T R B L`; `(INSIDE)` → `box-sizing: border-box` |

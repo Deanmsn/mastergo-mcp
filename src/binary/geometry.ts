@@ -9,6 +9,7 @@ import {
   findFloatField,
   plausibleTag,
   readCstr,
+  readVarint,
 } from "./codec.js";
 import type {
   InlineTextStyleInfo,
@@ -221,28 +222,36 @@ function parseTextColorRuns(
   const out: Array<{ start: number; end: number; refId: string }> = [];
   const stop = Math.min(end, from + 160);
   let p09 = -1;
+  let count = 0;
+  let afterCount = -1;
   for (let s = from; s + 5 < stop; s++) {
-    if (buf[s] === 0x09 && buf[s + 1] >= 1 && buf[s + 1] <= 32) {
-      const nextB = buf[s + 2];
-      if (nextB === 0x01 || nextB === 0x02) {
-        p09 = s;
-        break;
-      }
+    if (buf[s] !== 0x09) continue;
+    const cnt = readVarint(buf, s + 1, end);
+    if (!cnt || cnt.val < 1 || cnt.val > 128 || cnt.next >= end) continue;
+    const nextB = buf[cnt.next];
+    if (nextB === 0x01 || nextB === 0x02) {
+      p09 = s;
+      count = cnt.val;
+      afterCount = cnt.next;
+      break;
     }
   }
   if (p09 < 0) return out;
 
-  const count = buf[p09 + 1];
-  let p = p09 + 2;
+  let p = afterCount;
   for (let k = 0; k < count && p + 3 < end; k++) {
     let start = 0;
     if (buf[p] === 0x01) {
-      start = buf[p + 1];
-      p += 2;
+      const sv = readVarint(buf, p + 1, end);
+      if (!sv) break;
+      start = sv.val;
+      p = sv.next;
     }
     if (p + 1 >= end || buf[p] !== 0x02) break;
-    const rangeEnd = buf[p + 1];
-    p += 2;
+    const ev = readVarint(buf, p + 1, end);
+    if (!ev) break;
+    const rangeEnd = ev.val;
+    p = ev.next;
     if (p >= end || buf[p] !== 0x03) break;
     const cs = readCstr(buf, p + 1);
     if (!cs || !ID_RE.test(cs.s)) break;
@@ -251,6 +260,61 @@ function parseTextColorRuns(
     if (p < end && buf[p] === 0x00) p += 1;
   }
   return out;
+}
+
+/**
+ * 跳过单个文本 run 在 `02 <text>\0 [03 <styleId>\0]` 之后的布局缓存字段，直至段尾 `0x00`：
+ *   - `04 <varint>`：可选标志（常见 `04 01`）
+ *   - `05 <glyphCount:varint>` + `glyphCount` 对 `(x, y)`（每项 `00` 或 4B 紧凑浮点）
+ *   - `06 <fontCount:varint>` + `fontCount` 个字体描述 C 字符串
+ *   - `07 <glyphIdCount:varint>` + `glyphIdCount` 对 `(fontIdx:varint, glyphId:varint)`
+ *   - `00`：当前 run 结束标记
+ */
+function skipTextRunTail(buf: Buffer, pos: number, end: number): number {
+  let p = pos;
+  while (p < end) {
+    const tag = buf[p];
+    if (tag === 0x00) return p + 1;
+    if (tag === 0x04) {
+      const v = readVarint(buf, p + 1, end);
+      if (!v) return -1;
+      p = v.next;
+    } else if (tag === 0x05) {
+      const cnt = readVarint(buf, p + 1, end);
+      if (!cnt || cnt.val > 100000) return -1;
+      let q = cnt.next;
+      for (let i = 0; i < cnt.val * 2; i++) {
+        if (q >= end) return -1;
+        if (buf[q] === 0x00) q += 1;
+        else if (q + 4 <= end && plausibleTag(buf[q])) q += 4;
+        else return -1;
+      }
+      p = q;
+    } else if (tag === 0x06) {
+      const cnt = readVarint(buf, p + 1, end);
+      if (!cnt || cnt.val > 1000) return -1;
+      let q = cnt.next;
+      for (let i = 0; i < cnt.val; i++) {
+        const cs = readCstr(buf, q);
+        if (!cs || cs.next > end) return -1;
+        q = cs.next;
+      }
+      p = q;
+    } else if (tag === 0x07) {
+      const cnt = readVarint(buf, p + 1, end);
+      if (!cnt || cnt.val > 100000) return -1;
+      let q = cnt.next;
+      for (let i = 0; i < cnt.val * 2; i++) {
+        const v = readVarint(buf, q, end);
+        if (!v) return -1;
+        q = v.next;
+      }
+      p = q;
+    } else {
+      return -1;
+    }
+  }
+  return -1;
 }
 
 /** 解析 TEXT 节点的 `1c 08` 文本块：完整字符内容、多段富文本（含段级颜色）、水平对齐与字体/字号/行高 */
@@ -286,9 +350,11 @@ export function parseTextNode(
   let runCount = 0;
   const hdrStop = Math.min(end, q + 24);
   for (let i = q; i + 3 < hdrStop; i++) {
-    if (buf[i] === 0x06 && buf[i + 1] >= 1 && buf[i + 1] <= 64 && buf[i + 2] === 0x01) {
-      runCount = buf[i + 1];
-      runStart = i + 2;
+    if (buf[i] !== 0x06) continue;
+    const cnt = readVarint(buf, i + 1, end);
+    if (cnt && cnt.val >= 1 && cnt.val <= 256 && cnt.next < end && buf[cnt.next] === 0x01) {
+      runCount = cnt.val;
+      runStart = cnt.next;
       break;
     }
   }
@@ -326,20 +392,25 @@ export function parseTextNode(
       }
     }
     rawRuns.push({ key: ck.s, text: ct.s, styleId: sid });
-    const nextEnd = Math.min(end, p + 4096);
-    let jumped = false;
-    for (let s = p; s + 5 <= nextEnd; s++) {
-      if (buf[s] === 0x06 && buf[s + 1] === 0x00 && buf[s + 2] === 0x07 && buf[s + 3] === 0x00 && buf[s + 4] === 0x00) {
-        p = s + 5;
-        jumped = true;
-        break;
+    const exactNext = skipTextRunTail(buf, p, end);
+    if (exactNext >= 0) {
+      p = exactNext;
+    } else {
+      const nextEnd = Math.min(end, p + 4096);
+      let jumped = false;
+      for (let s = p; s + 5 <= nextEnd; s++) {
+        if (buf[s] === 0x06 && buf[s + 1] === 0x00 && buf[s + 2] === 0x07 && buf[s + 3] === 0x00 && buf[s + 4] === 0x00) {
+          p = s + 5;
+          jumped = true;
+          break;
+        }
       }
+      if (!jumped) break;
     }
-    if (!jumped) break;
   }
 
   if (rawRuns.length === 0) return null;
-  rawRuns.sort((a, b) => a.key.localeCompare(b.key));
+  rawRuns.sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0));
 
   // 查找段后颜色范围表 `09 <count>` 与默认样式兜底 `0a <styleId>\0`
   const colorRuns = paintMap ? parseTextColorRuns(buf, p, end) : [];

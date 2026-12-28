@@ -367,7 +367,20 @@ function formatNodeCompact(
       const child = formatNodeCompact(c.id, metaById, children, depth + 1, maxDepth, includeHidden, collapseIcons, isFlexContainer);
       if (child) kids.push(child);
     }
-    if (kids.length > 0) item.children = kids;
+    if (kids.length > 0) {
+      // 非 flex 自由定位容器的子节点按视觉阅读顺序（y 优先，同行再按 x）稳定排序，避免二进制乱序
+      if (!isFlexContainer && kids.length > 1) {
+        kids.sort((a, b) => {
+          const ay = typeof a.y === "number" ? a.y : 0;
+          const by = typeof b.y === "number" ? b.y : 0;
+          if (ay !== by) return ay - by;
+          const ax = typeof a.x === "number" ? a.x : 0;
+          const bx = typeof b.x === "number" ? b.x : 0;
+          return ax - bx;
+        });
+      }
+      item.children = kids;
+    }
   }
   return item;
 }
@@ -714,7 +727,7 @@ export function buildTools(): ToolDef[] {
       name: "inspect_frame",
       description:
         "高精度、低 Token 还原单个 MasterGo 画板/组件子树（面向前端 Vue / CSS / uni-app 还原推荐首选）。" +
-        "自动过滤隐藏图层，将 RGBA 转为标准 #RRGGBB/rgba(...)，输出 TEXT 完整文案/字号/行高/字体/对齐/富文本多色 runs、" +
+        "自动过滤隐藏图层，非 flex 容器子节点按视觉阅读顺序（y 优先、x 次之）稳定排序，将 RGBA 转为标准 #RRGGBB/rgba(...)，输出 TEXT 完整文案/字号/行高/字体/对齐/富文本多色 runs、" +
         "容器与混合 RECTANGLE 圆角、阴影（DROP_SHADOW/INNER_SHADOW）与模糊（LAYER_BLUR/BACKGROUND_BLUR）、" +
         "渐变（含 CSS angleDeg 与 handles）、图片 IMAGE（含 imageRef 资源路径）、边框与 flex 自动布局嵌套树。" +
         "支持直接粘贴带 ?page_id=...&layer_id=... 的 MasterGo URL；缺 page_id 时 O(深度) 自动反查所属页面。",

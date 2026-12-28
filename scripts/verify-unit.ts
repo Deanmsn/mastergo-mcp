@@ -6,7 +6,8 @@
  */
 
 import { extractIdsFromUrl } from "../src/mastergo.ts";
-import { isPaintIdBytes, isStrictNodeIdBytes } from "../src/binary/codec.ts";
+import { isPaintIdBytes, isStrictNodeIdBytes, readVarint } from "../src/binary/codec.ts";
+import { parseTextNode } from "../src/binary/geometry.ts";
 import { parsePageBlocks } from "../src/page-index.ts";
 import { inferFontWeight } from "../src/tools.ts";
 
@@ -95,6 +96,54 @@ function check(cond: boolean, msg: string): void {
   check(inferFontWeight("Alimama-Bold") === 700, "fontWeight: Bold -> 700");
   check(inferFontWeight("PingFang SC 中黑体") === 500, "fontWeight: 中黑体 -> 500");
   check(inferFontWeight("UnknownFont") === undefined, "fontWeight: 无字重后缀 -> undefined");
+}
+
+// ---- 5. readVarint & 含字形缓存的多段富文本 parseTextNode ----
+{
+  const v1 = readVarint(Buffer.from([0x7f]), 0);
+  const v2 = readVarint(Buffer.from([0xf2, 0x01]), 0);
+  check(v1?.val === 127 && v1.next === 1, "readVarint: 单字节 0x7f = 127");
+  check(v2?.val === 242 && v2.next === 2, "readVarint: 双字节 0xf2 0x01 = 242");
+
+  // 构造含 05 坐标对 + 06 字体串 + 07 字形 ID 对的两段富文本 + 09 段级多色表
+  const textBuf = Buffer.concat([
+    Buffer.from([0x1c, 0x08, 0x03, 0x00, 0x06, 0x02]),
+    // run a0: "主标题" + style 1:1 + 05(1 pair) + 06(1 font) + 07(1 glyph) + 00
+    Buffer.from("\x01a0\x00\x02主标题\x00\x031:1\x00", "utf8"),
+    Buffer.from([0x05, 0x01, 0x00, 0x84, 0x00, 0x00, 0x00, 0x06, 0x01]),
+    Buffer.from("Source Han Sans/Medium\x00", "utf8"),
+    Buffer.from([0x07, 0x01, 0x00, 0xee, 0x98, 0xb9, 0x02, 0x00]),
+    // run a1: "（副标题）" + style 1:2 + 04 01 + 05(1 pair) + 06(1 font) + 07(1 glyph) + 00
+    Buffer.from("\x01a1\x00\x02（副标题）\x00\x031:2\x00", "utf8"),
+    Buffer.from([0x04, 0x01, 0x05, 0x01, 0x00, 0x84, 0x00, 0x00, 0x00, 0x06, 0x01]),
+    Buffer.from("Source Han Sans/Regular\x00", "utf8"),
+    Buffer.from([0x07, 0x01, 0x00, 0xbf, 0x07, 0x00]),
+    // 段后颜色表 08 00 09 02: [0,3)->2:1, [3,8)->2:2
+    Buffer.from([0x08, 0x00, 0x09, 0x02, 0x02, 0x03, 0x03]),
+    Buffer.from("2:1\x00\x00", "utf8"),
+    Buffer.from([0x01, 0x03, 0x02, 0x08, 0x03]),
+    Buffer.from("2:2\x00\x00", "utf8"),
+  ]);
+  const textStyleMap = new Map([
+    ["1:1", { fontFamily: "Source Han Sans", fontPostScriptName: "SourceHanSansCN-Medium", fontSize: 32, lineHeight: 40, letterSpacing: null }],
+    ["1:2", { fontFamily: "Source Han Sans", fontPostScriptName: "SourceHanSansCN-Regular", fontSize: 24, lineHeight: 32, letterSpacing: null }],
+  ]);
+  const paintMap = new Map([
+    ["2:1", { kind: "SOLID" as const, color: { r: 0.1, g: 0.1, b: 0.1, a: 1 }, isVisible: true }],
+    ["2:2", { kind: "SOLID" as const, color: { r: 0.5, g: 0.5, b: 0.5, a: 1 }, isVisible: true }],
+  ]);
+  const parsed = parseTextNode(textBuf, 0, textBuf.length, textStyleMap, paintMap);
+  check(parsed?.characters === "主标题（副标题）", `parseTextNode 含字形缓存多段拼接完整 (${parsed?.characters})`);
+  check(
+    parsed?.runs?.length === 2 &&
+      parsed.runs[0].text === "主标题" &&
+      parsed.runs[0].fontSize === 32 &&
+      parsed.runs[0].color?.r === 0.1 &&
+      parsed.runs[1].text === "（副标题）" &&
+      parsed.runs[1].fontSize === 24 &&
+      parsed.runs[1].color?.r === 0.5,
+    "parseTextNode 含字形缓存多段恢复 runs 独立字号与多色"
+  );
 }
 
 console.log(failed === 0 ? "\nPASS: verify-unit 全部通过" : `\nFAIL: ${failed} 项失败`);
